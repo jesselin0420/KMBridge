@@ -7,7 +7,11 @@
     </key>
     <key name="password" type="s">
       <default>''</default>
-      <summary>密碼（Windows 那台要設一樣的）</summary>
+      <summary>密碼（另一台要設一樣的）</summary>
+    </key>
+    <key name="peer-host" type="s">
+      <default>''</default>
+      <summary>另一台的 IP（空白＝等對方連過來）</summary>
     </key>
     <key name="port" type="i">
       <range min="1024" max="65535"/>
@@ -22,7 +26,7 @@
         <choice value="bottom"/>
       </choices>
       <default>'right'</default>
-      <summary>Windows 的螢幕在這台的哪一邊</summary>
+      <summary>另一台的螢幕在這台的哪一邊</summary>
     </key>
     <key name="clipboard" type="b">
       <default>true</default>
@@ -31,7 +35,7 @@
     <key name="speed" type="d">
       <range min="0.3" max="4.0"/>
       <default>1.0</default>
-      <summary>控制 Windows 時的滑鼠速度倍數</summary>
+      <summary>控制另一台時的滑鼠速度倍數</summary>
     </key>
   </schema>
 </schemalist>

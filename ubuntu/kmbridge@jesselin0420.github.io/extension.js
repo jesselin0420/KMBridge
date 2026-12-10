@@ -1,13 +1,14 @@
 // KMBridge 鍵鼠共用（Ubuntu / GNOME 端）
 //
-// 兩台電腦（這台 Ubuntu 和一台 Windows）在同一個區網裡共用鍵盤滑鼠：
+// 兩台電腦（這台 Ubuntu 和另一台 Windows 或 Linux）在同一個區網裡共用鍵盤滑鼠：
 //   - 哪一台的滑鼠移到「對方那一邊」的螢幕邊緣，就變成控制另一台；移回來就還回去
 //   - 文字剪貼簿自動同步
 //   - Ctrl+Alt+Esc：控制對方時，緊急收回控制權
 //
-// Ubuntu 這邊在等 Windows 連過來（連接埠預設 24860），只接受區網位址，連線內容用密碼加密。
+// 連線：一台「等對方連過來」（設定裡「另一台的 IP」空白），另一台填它的 IP 連過去；
+// 連接埠預設 24860，只接受區網位址，連線內容用密碼加密。
 // Wayland 不讓一般程式抓鍵鼠或模擬輸入，所以整個做在 GNOME Shell 擴充功能裡：
-//   - 控制對方：Main.pushModal 把所有鍵鼠事件抓過來、游標藏起來，轉送給 Windows
+//   - 控制對方：Main.pushModal 把所有鍵鼠事件抓過來、游標藏起來，轉送給另一台
 //   - 被控制：Clutter 虛擬輸入裝置（跟 GNOME 遠端桌面同一套）
 
 import Clutter from 'gi://Clutter';
@@ -27,6 +28,8 @@ import {Link, isPrivateAddress, bbox, atEdge, entryPoint, step, exitPoint} from 
 
 const EDGE_POLL_MS = 15;
 const COOLDOWN_US = 400 * 1000;
+const RETRY_SECONDS = 2;           // 主動連線失敗後幾秒再試
+const RETRY_BAD_PASSWORD = 10;
 const MAX_CLIP = 1024 * 1024;
 
 // 傳輸用的按鍵編號（1 左 2 右 3 中 4 上一頁 5 下一頁）↔ Clutter（1 左 2 中 3 右 8 上一頁 9 下一頁）
@@ -81,12 +84,14 @@ class Bridge {
         this._grabActor.connect('captured-event', (actor, event) => this._onGrabEvent(event));
 
         this._settingsId = this._settings.connect('changed', (s, key) => {
-            if (['enabled', 'password', 'port'].includes(key))
+            if (['enabled', 'password', 'port', 'peer-host'].includes(key))
                 this._restart();
             else
                 this._emitStatus();
         });
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
+            // 控制中螢幕排列變了（接上／拔掉延伸螢幕）：先把控制權還回來，免得位置全亂
+            this._leaveRemote(true);
             this._link?.send({t: 'screen', mons: this._localMons()});
         });
         this._selection = global.display.get_selection();
@@ -98,7 +103,7 @@ class Bridge {
             this._pollEdge();
             return GLib.SOURCE_CONTINUE;
         });
-        this._listen();
+        this._startNet();
     }
 
     stop() {
@@ -109,7 +114,7 @@ class Bridge {
         this._settings.disconnect(this._settingsId);
         Main.layoutManager.disconnect(this._monitorsId);
         this._selection.disconnect(this._selectionId);
-        this._stopListening();
+        this._stopNet();
         this._grabActor.destroy();
         this._grabActor = null;
         this._vPointer = null;
@@ -125,8 +130,14 @@ class Bridge {
             s = '請先到「設定…」設定密碼（兩台要一樣）';
         else if (this._note === 'port-busy')
             return `連接埠 ${port} 被別的程式占用，請到設定換一個`;
+        else if (!this._link && this._host() && this._note === 'not-private')
+            s = `${this._host()} 不是區網 IP（例如 192.168.x.x）`;
+        else if (!this._link && this._host() && this._note === 'connect-failed')
+            s = `連不上 ${this._host()}（另一台有開鍵鼠共用嗎？IP 對嗎？），重試中…`;
+        else if (!this._link && this._host())
+            s = `正在連線 ${this._host()}…`;
         else if (!this._link)
-            s = `等待 Windows 連線（連接埠 ${port}）…`;
+            s = `等待另一台連線（連接埠 ${port}）…`;
         else if (this._mode === 'controlling')
             s = `正在控制 ${this._peerName}（Ctrl+Alt+Esc 收回）`;
         else if (this._mode === 'controlled')
@@ -134,7 +145,7 @@ class Bridge {
         else
             s = `已連線 ${this._peerName}，在${SIDE_NAMES[this._side()]}`;
         if (this._note === 'bad-password' && !this._link)
-            s += '\n（剛才有人連線，但密碼不一樣）';
+            s += this._host() ? '\n（密碼跟另一台不一樣）' : '\n（剛才有人連線，但密碼不一樣）';
         return s;
     }
 
@@ -150,7 +161,7 @@ class Bridge {
     get state() {
         if (!this._settings.get_boolean('enabled'))
             return 'off';
-        if (!this._settings.get_string('password') || this._note === 'port-busy')
+        if (!this._settings.get_string('password') || this._note === 'port-busy' || this._note === 'not-private')
             return 'error';
         if (this._link)
             return this._mode === 'local' ? 'connected' : 'active';
@@ -166,18 +177,77 @@ class Bridge {
         return SIDE_NAMES[s] ? s : 'right';
     }
 
+    // 另一台的 IP：空白＝等對方連過來
+    _host() {
+        return this._settings.get_string('peer-host').trim();
+    }
+
     _localMons() {
         return Main.layoutManager.monitors.map(m => [m.x, m.y, m.width, m.height]);
     }
 
     // ───────────────────────── 連線 ─────────────────────────
 
-    _listen() {
+    _startNet() {
         this._note = '';
         if (!this._settings.get_boolean('enabled') || !this._settings.get_string('password')) {
             this._emitStatus();
             return;
         }
+        if (this._host())
+            this._dial();
+        else
+            this._listen();
+    }
+
+    // 主動連到另一台；斷線或失敗就過一下再連
+    _dial() {
+        this._retryId = 0;
+        this._dialCancel = new Gio.Cancellable();
+        const cancel = this._dialCancel;
+        const client = new Gio.SocketClient({timeout: 4});
+        client.connect_to_host_async(this._host(), this._settings.get_int('port'), cancel, (c, res) => {
+            let conn;
+            try {
+                conn = c.connect_to_host_finish(res);
+            } catch (e) {
+                if (cancel.is_cancelled())
+                    return;
+                this._note = 'connect-failed';
+                this._scheduleDial(RETRY_SECONDS);
+                this._emitStatus();
+                return;
+            }
+            if (cancel.is_cancelled()) {
+                conn.close(null);
+                return;
+            }
+            let addr = '';
+            try {
+                addr = conn.get_remote_address().get_address().to_string();
+            } catch (e) {}
+            if (!isPrivateAddress(addr)) {
+                conn.close(null);
+                this._note = 'not-private';
+                this._emitStatus();
+                return;
+            }
+            this._pending.add(this._makeLink(conn, false));
+        });
+        this._emitStatus();
+    }
+
+    _scheduleDial(seconds) {
+        if (this._retryId || !this._host() || !this._dialCancel || this._dialCancel.is_cancelled())
+            return;
+        this._retryId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
+            this._retryId = 0;
+            this._dial();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _listen() {
         this._service = new Gio.SocketService();
         try {
             this._service.add_inet_port(this._settings.get_int('port'), null);
@@ -195,7 +265,13 @@ class Bridge {
         this._emitStatus();
     }
 
-    _stopListening() {
+    _stopNet() {
+        this._dialCancel?.cancel();
+        this._dialCancel = null;
+        if (this._retryId) {
+            GLib.source_remove(this._retryId);
+            this._retryId = 0;
+        }
         if (this._service) {
             this._service.stop();
             this._service.close();
@@ -208,8 +284,8 @@ class Bridge {
 
     _restart() {
         this._leaveRemote(true);
-        this._stopListening();
-        this._listen();
+        this._stopNet();
+        this._startNet();
     }
 
     _onIncoming(conn) {
@@ -226,7 +302,11 @@ class Bridge {
             conn.close(null);
             return;
         }
-        const link = new Link(conn, true, this._settings.get_string('password'), {
+        this._pending.add(this._makeLink(conn, true));
+    }
+
+    _makeLink(conn, isServer) {
+        return new Link(conn, isServer, this._settings.get_string('password'), {
             getHello: () => ({
                 t: 'hello', magic: 'kmbridge', os: 'linux',
                 name: GLib.get_host_name(), mons: this._localMons(),
@@ -238,7 +318,6 @@ class Bridge {
             },
             onClose: (l, reason) => this._onClose(l, reason),
         });
-        this._pending.add(link);
     }
 
     _onReady(link, hello) {
@@ -261,10 +340,14 @@ class Bridge {
 
     _onClose(link, reason) {
         this._pending.delete(link);
-        if (reason === 'replaced')     // Windows 重新連線，新的已經接上了
+        if (reason === 'replaced')     // 另一台重新連線，新的已經接上了
             return;
         if (reason === 'bad-password')
             this._note = 'bad-password';
+        else if (reason !== 'stopped' && this._host())
+            this._note = 'connect-failed';
+        if (reason !== 'stopped' && reason !== 'replaced')
+            this._scheduleDial(reason === 'bad-password' ? RETRY_BAD_PASSWORD : RETRY_SECONDS);
         if (link !== this._link) {
             this._emitStatus();
             return;
@@ -278,6 +361,8 @@ class Bridge {
     _onMessage(msg) {
         switch (msg.t) {
         case 'screen':
+            // 另一台的螢幕排列變了：控制中的話先把控制權還回來
+            this._leaveRemote(true);
             this._remoteMons = validMons(msg.mons);
             break;
         case 'enter':
@@ -464,6 +549,9 @@ class Bridge {
     }
 
     _onMotion(ex, ey) {
+        // 螢幕排列變動等情況下 mutter 可能把游標又顯示出來，控制中要一直藏著
+        if (this._mode === 'controlling' && this._cursor.get_pointer_visible())
+            this._cursor.set_pointer_visible(false);
         let dx, dy;
         const s = this._stale;
         if (s && Math.hypot(ex - s[0], ey - s[1]) < Math.hypot(ex - this._lastX, ey - this._lastY)) {

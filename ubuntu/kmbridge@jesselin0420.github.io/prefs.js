@@ -33,7 +33,8 @@ export default class KMBridgePrefs extends ExtensionPreferences {
         // ── 連線 ──
         const conn = new Adw.PreferencesGroup({
             title: '連線',
-            description: 'Windows 那台的 KMBridge 要填「這台的 IP」、同一個連接埠和同一個密碼。',
+            description: '兩台中一台選「等對方連過來」，另一台選「連到對方」並填它的 IP；連接埠和密碼兩台要一樣。\n' +
+                '另一台可以是 Windows 或 Ubuntu。',
         });
         page.add(conn);
 
@@ -48,6 +49,23 @@ export default class KMBridgePrefs extends ExtensionPreferences {
         const enabled = new Adw.SwitchRow({title: '啟用鍵鼠共用'});
         settings.bind('enabled', enabled, 'active', Gio.SettingsBindFlags.DEFAULT);
         conn.add(enabled);
+
+        const how = new Adw.ComboRow({
+            title: '連線方式',
+            model: Gtk.StringList.new(['等對方連過來', '連到對方']),
+        });
+        const host = new Adw.EntryRow({title: '對方的 IP'});
+        host.text = settings.get_string('peer-host');
+        host.show_apply_button = true;
+        how.selected = host.text.trim() ? 1 : 0;
+        host.visible = how.selected === 1;
+        host.connect('apply', () => settings.set_string('peer-host', host.text.trim()));
+        how.connect('notify::selected', () => {
+            host.visible = how.selected === 1;
+            settings.set_string('peer-host', how.selected === 1 ? host.text.trim() : '');
+        });
+        conn.add(how);
+        conn.add(host);
 
         const pw = new Adw.PasswordEntryRow({title: '密碼（兩台要一樣）'});
         pw.text = settings.get_string('password');
@@ -66,13 +84,13 @@ export default class KMBridgePrefs extends ExtensionPreferences {
         // ── 螢幕位置 ──
         const layout = new Adw.PreferencesGroup({
             title: '螢幕位置',
-            description: '滑鼠移到這一邊的螢幕邊緣，就會跑到 Windows；從 Windows 的反方向邊緣移回來。\n' +
-                'Windows 那台也要設定「Ubuntu 在它的哪一邊」，通常是相反的方向。',
+            description: '滑鼠移到這一邊的螢幕邊緣，就會跑到另一台；從另一台的反方向邊緣移回來。\n' +
+                '另一台也要設定「這台在它的哪一邊」，通常是相反的方向。接上或拔掉延伸螢幕時，控制權會自動回到原本那台。',
         });
         page.add(layout);
 
         const side = new Adw.ComboRow({
-            title: 'Windows 的螢幕在這台的',
+            title: '另一台的螢幕在這台的',
             model: Gtk.StringList.new(SIDE_LABELS),
         });
         side.selected = Math.max(SIDES.indexOf(settings.get_string('side')), 0);
@@ -80,8 +98,8 @@ export default class KMBridgePrefs extends ExtensionPreferences {
         layout.add(side);
 
         const speed = new Adw.SpinRow({
-            title: '控制 Windows 時的滑鼠速度',
-            subtitle: '1 ＝ 跟這台一樣；Windows 解析度比較高時可以調大',
+            title: '控制另一台時的滑鼠速度',
+            subtitle: '1 ＝ 跟這台一樣；另一台解析度比較高時可以調大',
             digits: 1,
             adjustment: new Gtk.Adjustment({lower: 0.3, upper: 4.0, step_increment: 0.1, page_increment: 0.5}),
         });
@@ -96,7 +114,7 @@ export default class KMBridgePrefs extends ExtensionPreferences {
         other.add(clip);
         other.add(new Adw.ActionRow({
             title: '緊急收回控制權',
-            subtitle: '控制 Windows 時按 Ctrl+Alt+Esc，鍵盤滑鼠馬上回到這台',
+            subtitle: '控制另一台時按 Ctrl+Alt+Esc，鍵盤滑鼠馬上回到這台',
         }));
     }
 }

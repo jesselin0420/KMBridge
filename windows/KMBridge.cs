@@ -1,11 +1,12 @@
 // KMBridge 鍵鼠共用 (Windows)
 //
-// 同一個區網裡的 Windows 和 Ubuntu 共用鍵盤滑鼠：
+// 同一個區網裡的兩台電腦（這台 Windows 和另一台 Windows 或 Ubuntu）共用鍵盤滑鼠：
 //   - 哪一台的滑鼠移到「對方那一邊」的螢幕邊緣，就變成控制另一台；移回來就還回去（兩台都能當主控）
 //   - 文字剪貼簿自動同步
 //   - Ctrl+Alt+Esc：控制對方時，緊急收回控制權
 //
-// Windows 這邊主動連到 Ubuntu（Ubuntu 的 IP、連接埠預設 24860），只能連區網位址，連線內容用密碼加密。
+// 連線：一台「等對方連過來」（設定裡不填 IP），另一台填它的 IP 連過去（連接埠預設 24860）；
+// 只接受區網位址，連線內容用密碼加密。
 // 協定和 Ubuntu 端 net.js 開頭的說明完全一樣。
 //
 // 編譯：build.bat（用 Windows 內建的 .NET Framework 4 編譯器，C# 5）
@@ -77,7 +78,10 @@ namespace KMBridge
         public string Host = "";
         public string Password = "";
         public int Port = 24860;
-        public string Side = "left";   // Ubuntu 的螢幕在這台的哪一邊
+        public string Side = "left";   // 另一台的螢幕在這台的哪一邊
+
+        // Host 空白＝等對方連過來
+        public bool Listen { get { return string.IsNullOrEmpty(Host); } }
         public bool Clipboard = true;
         public double Speed = 1.0;
 
@@ -228,14 +232,16 @@ namespace KMBridge
         int pending;
         volatile bool closed;
         public volatile bool Ready;
+        readonly bool isServer;
 
-        public Link(TcpClient c, string pw)
+        public Link(TcpClient c, string pw, bool server)
         {
             client = c;
             password = pw;
+            isServer = server;
             client.NoDelay = true;
             ns = client.GetStream();
-            ns.ReadTimeout = 8000;   // Ubuntu 每 2 秒會送 ping，8 秒沒消息就算斷線
+            ns.ReadTimeout = 8000;   // 兩邊每 2 秒都會送 ping，8 秒沒消息就算斷線
         }
 
         // 在呼叫的執行緒上跑到斷線為止，回傳原因：bad-password / not-kmbridge / timeout / closed
@@ -266,16 +272,20 @@ namespace KMBridge
                 var headBytes = head.ToArray();
                 string line = Encoding.ASCII.GetString(headBytes, 0, nl).Trim();
                 if (!line.StartsWith("KMB1 ") || line.Length != 37) return "not-kmbridge";
-                byte[] serverNonce;
-                try { serverNonce = Unhex(line.Substring(5)); }
+                byte[] peerNonce;
+                try { peerNonce = Unhex(line.Substring(5)); }
                 catch (FormatException) { return "not-kmbridge"; }
 
-                // 2. 金鑰（Ubuntu 是 server：s2c 是它送的，c2s 是我們送的）
-                var master = ChaCha20.Sha256(Encoding.UTF8.GetBytes(password), serverNonce, myNonce);
+                // 2. 金鑰（等人連過來的是 server：s2c 是 server 送的，c2s 是 client 送的）
+                var master = isServer
+                    ? ChaCha20.Sha256(Encoding.UTF8.GetBytes(password), myNonce, peerNonce)
+                    : ChaCha20.Sha256(Encoding.UTF8.GetBytes(password), peerNonce, myNonce);
+                var sendKey = ChaCha20.Sha256(Encoding.ASCII.GetBytes(isServer ? "s2c" : "c2s"), master);
+                var recvKey = ChaCha20.Sha256(Encoding.ASCII.GetBytes(isServer ? "c2s" : "s2c"), master);
                 lock (sendLock)
                 {
-                    sendCipher = new ChaCha20(ChaCha20.Sha256(Encoding.ASCII.GetBytes("c2s"), master));
-                    recvCipher = new ChaCha20(ChaCha20.Sha256(Encoding.ASCII.GetBytes("s2c"), master));
+                    sendCipher = new ChaCha20(sendKey);
+                    recvCipher = new ChaCha20(recvKey);
                 }
                 Send(h.GetHello());
 
@@ -853,7 +863,7 @@ namespace KMBridge
             connector.Start();
             UpdateStatus();
 
-            if (string.IsNullOrEmpty(cfg.Host) || string.IsNullOrEmpty(cfg.Password))
+            if (string.IsNullOrEmpty(cfg.Password))
                 ui.BeginInvoke((Action)ShowSettings);
         }
 
@@ -863,6 +873,7 @@ namespace KMBridge
             LeaveRemote(true, double.NaN);
             var l = link;
             if (l != null) l.Close();
+            CloseIncoming();
             wake.Set();
             if (mouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(mouseHook);
             if (keyHook != IntPtr.Zero) Native.UnhookWindowsHookEx(keyHook);
@@ -885,7 +896,7 @@ namespace KMBridge
         {
             var c = cfg;
             if (!c.Enabled) return "已關閉";
-            if (string.IsNullOrEmpty(c.Host) || string.IsNullOrEmpty(c.Password)) return "請先到「設定…」填 Ubuntu 的 IP 和密碼";
+            if (string.IsNullOrEmpty(c.Password)) return "請先到「設定…」填密碼";
             if (link != null && link.Ready)
             {
                 if (mode == Controlling) return "正在控制 " + peerName + "（Ctrl+Alt+Esc 收回）";
@@ -903,7 +914,7 @@ namespace KMBridge
             enabledItem.Checked = cfg.Enabled;
             var c = cfg;
             bool connected = link != null && link.Ready;
-            bool error = !connected && c.Enabled && (connError || string.IsNullOrEmpty(c.Host) || string.IsNullOrEmpty(c.Password));
+            bool error = !connected && c.Enabled && (connError || string.IsNullOrEmpty(c.Password));
             if (mode == Controlling || mode == Controlled) tray.Icon = iconActive;
             else if (connected) tray.Icon = iconOn;
             else if (error) tray.Icon = iconError;
@@ -930,6 +941,7 @@ namespace KMBridge
             LeaveRemote(true, double.NaN);
             var l = link;
             if (l != null) l.Close();   // 用新設定重新連線
+            CloseIncoming();
             wake.Set();
             UpdateStatus();
         }
@@ -953,11 +965,14 @@ namespace KMBridge
         void ShowHelp()
         {
             MessageBox.Show(
-                "・滑鼠移到 Ubuntu 那一邊的螢幕邊緣，鍵盤滑鼠就會去控制 Ubuntu；從 Ubuntu 的另一邊移回來就回到這台\n" +
-                "・Ubuntu 的鍵盤滑鼠也可以用同樣方式控制這台\n" +
+                "・滑鼠移到另一台那一邊的螢幕邊緣，鍵盤滑鼠就會去控制另一台；從另一台那邊移回來就回到這台\n" +
+                "・另一台的鍵盤滑鼠也可以用同樣方式控制這台\n" +
                 "・在一台複製文字，另一台可以直接貼上\n" +
                 "・控制對方時按 Ctrl+Alt+Esc 可以馬上收回\n\n" +
-                "連不上時：確認兩台在同一個網路、Ubuntu 的鍵鼠共用有開、IP 和密碼都對。\n" +
+                "・接上或拔掉延伸螢幕時，控制權會自動回到原本那台\n\n" +
+                "連線：一台選「等對方連過來」，另一台選「連到對方」並填它的 IP。\n" +
+                "連不上時：確認兩台在同一個網路、另一台的鍵鼠共用有開、IP 和密碼都對；\n" +
+                "等對方連過來的那台如果是 Windows，第一次會跳防火牆詢問，要按「允許」。\n" +
                 "Windows 的「以系統管理員身分執行」的程式（例如工作管理員）裡，要用系統管理員身分執行 KMBridge 才能操作。",
                 Program.Title);
         }
@@ -968,11 +983,16 @@ namespace KMBridge
             while (!stopping)
             {
                 var c = cfg;
-                if (!c.Enabled || string.IsNullOrEmpty(c.Host) || string.IsNullOrEmpty(c.Password))
+                if (!c.Enabled || string.IsNullOrEmpty(c.Password))
                 {
                     connState = "";
                     UpdateStatus();
                     wake.WaitOne(2000);
+                    continue;
+                }
+                if (c.Listen)
+                {
+                    ListenLoop(c);
                     continue;
                 }
                 IPAddress addr = null;
@@ -1000,24 +1020,24 @@ namespace KMBridge
                     var ar = tcp.BeginConnect(addr, c.Port, null, null);
                     if (!ar.AsyncWaitHandle.WaitOne(3000)) throw new SocketException((int)SocketError.TimedOut);
                     tcp.EndConnect(ar);
-                    var l = new Link(tcp, c.Password);
+                    var l = new Link(tcp, c.Password, false);
                     link = l;
                     connError = false;
                     reason = l.Run(this);
+                    OnDisconnected(l);
                 }
                 catch (Exception)
                 {
                     reason = "connect-failed";
                     if (tcp != null) tcp.Close();
                 }
-                OnDisconnected();
                 if (stopping) break;
                 connError = reason == "bad-password" || reason == "not-kmbridge";
                 switch (reason)
                 {
-                    case "bad-password": connState = "密碼跟 Ubuntu 那台不一樣"; break;
+                    case "bad-password": connState = "密碼跟另一台不一樣"; break;
                     case "not-kmbridge": connState = c.Host + " 的連接埠 " + c.Port + " 不是鍵鼠共用"; break;
-                    case "connect-failed": connState = "連不上 " + c.Host + "（Ubuntu 有開鍵鼠共用嗎？IP 對嗎？）"; break;
+                    case "connect-failed": connState = "連不上 " + c.Host + "（另一台有開鍵鼠共用、選「等對方連過來」嗎？IP 對嗎？）"; break;
                     default: connState = "跟 " + c.Host + " 的連線斷了，重新連線中…"; break;
                 }
                 UpdateStatus();
@@ -1025,9 +1045,92 @@ namespace KMBridge
             }
         }
 
-        void OnDisconnected()
+        // 等對方連過來：一直等到設定改了或程式結束
+        readonly List<Link> incoming = new List<Link>();
+
+        void ListenLoop(Config c)
         {
-            link = null;
+            TcpListener listener;
+            try
+            {
+                listener = new TcpListener(IPAddress.Any, c.Port);
+                listener.Start();
+            }
+            catch (SocketException)
+            {
+                connError = true;
+                connState = "連接埠 " + c.Port + " 被別的程式占用，請到設定換一個";
+                UpdateStatus();
+                wake.WaitOne(5000);
+                return;
+            }
+            connError = false;
+            connState = "等待另一台連線（連接埠 " + c.Port + "）…";
+            UpdateStatus();
+            try
+            {
+                while (!stopping && cfg == c)
+                {
+                    var ar = listener.BeginAcceptTcpClient(null, null);
+                    while (!ar.IsCompleted && !stopping && cfg == c)
+                        WaitHandle.WaitAny(new[] { ar.AsyncWaitHandle, (WaitHandle)wake }, 2000);
+                    if (!ar.IsCompleted) break;
+                    TcpClient tcp;
+                    try { tcp = listener.EndAcceptTcpClient(ar); }
+                    catch (Exception) { continue; }
+                    var ep = tcp.Client.RemoteEndPoint as IPEndPoint;
+                    lock (incoming)
+                    {
+                        if (ep == null || !Link.IsPrivate(ep.Address) || incoming.Count >= 4)
+                        {
+                            tcp.Close();
+                            continue;
+                        }
+                        var l = new Link(tcp, c.Password, true);
+                        incoming.Add(l);
+                        new Thread(delegate() { RunIncoming(l); }) { IsBackground = true, Name = "KMBridge link" }.Start();
+                    }
+                }
+            }
+            finally
+            {
+                listener.Stop();   // 已經接上的連線留著，ApplyConfig 會關掉
+            }
+        }
+
+        void RunIncoming(Link l)
+        {
+            string reason = l.Run(this);
+            lock (incoming) incoming.Remove(l);
+            bool wasCurrent = link == l;
+            OnDisconnected(l);
+            var c = cfg;
+            if (stopping || !c.Listen) return;
+            if (reason == "bad-password" && !wasCurrent)
+            {
+                connError = true;
+                connState = "剛才有人連線，但密碼不一樣";
+            }
+            else if (link == null)
+            {
+                connError = false;
+                connState = "等待另一台連線（連接埠 " + c.Port + "）…";
+            }
+            UpdateStatus();
+        }
+
+        void CloseIncoming()
+        {
+            lock (incoming)
+                foreach (var l in incoming.ToArray()) l.Close();
+        }
+
+        void OnDisconnected(Link l)
+        {
+            // 對方重新連上時，舊的連線已經被新的取代了，不用管
+#pragma warning disable 420   // volatile 欄位交給 Interlocked 用沒問題
+            if (Interlocked.CompareExchange(ref link, null, l) != l) return;
+#pragma warning restore 420
             EndControlled();
             Post(delegate { LeaveRemote(false, double.NaN); });
             UpdateStatus();
@@ -1043,6 +1146,17 @@ namespace KMBridge
 
         public void OnReady(Link l, Dictionary<string, object> hello)
         {
+#pragma warning disable 420
+            var old = Interlocked.Exchange(ref link, l);
+#pragma warning restore 420
+            if (old != null && old != l)
+            {
+                // 對方重新連線：換成新的
+                EndControlled();
+                Post(delegate { LeaveRemote(false, double.NaN); });
+                old.Close();
+            }
+            connError = false;
             remoteMons = ParseMons(hello);
             string n = Link.Str(hello, "name");
             peerName = string.IsNullOrEmpty(n) ? cfg.Host : n;
@@ -1075,10 +1189,13 @@ namespace KMBridge
         // 連線執行緒上執行
         public void OnMessage(Link l, Dictionary<string, object> msg)
         {
+            if (l != link) return;
             switch (Link.Str(msg, "t"))
             {
                 case "screen":
+                    // 另一台接上／拔掉延伸螢幕：控制中的話先把控制權還回來，免得位置全亂
                     remoteMons = ParseMons(msg);
+                    Post(delegate { LeaveRemote(true, double.NaN); });
                     break;
                 case "enter":
                     if (mode == Controlling)
@@ -1150,6 +1267,9 @@ namespace KMBridge
 
         void OnDisplayChanged(object sender, EventArgs e)
         {
+            if (ui.InvokeRequired) { Post(delegate { OnDisplayChanged(sender, e); }); return; }
+            // 這台接上／拔掉延伸螢幕：控制中的話先把控制權還回來（Windows 這時也會把藏起來的游標載回來）
+            LeaveRemote(true, double.NaN);
             RefreshLocalMons();
             var l = link;
             if (l != null && l.Ready)
@@ -1394,7 +1514,7 @@ namespace KMBridge
         public Config Result;
         readonly TextBox host, pw;
         readonly NumericUpDown port, speed;
-        readonly ComboBox side;
+        readonly ComboBox side, how;
         readonly CheckBox enabled, clipboard, autostart;
 
         public SettingsForm(Config c)
@@ -1415,7 +1535,11 @@ namespace KMBridge
             Controls.Add(t);
 
             enabled = new CheckBox { Text = "啟用鍵鼠共用", Checked = c.Enabled, AutoSize = true };
-            host = new TextBox { Text = c.Host, Width = 220 };
+            how = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
+            how.Items.AddRange(new object[] { "等對方連過來", "連到對方（要填對方的 IP）" });
+            how.SelectedIndex = c.Listen ? 0 : 1;
+            host = new TextBox { Text = c.Host, Width = 220, Enabled = !c.Listen };
+            how.SelectedIndexChanged += delegate { host.Enabled = how.SelectedIndex == 1; };
             pw = new TextBox { Text = c.Password, Width = 220, UseSystemPasswordChar = true };
             port = new NumericUpDown { Minimum = 1024, Maximum = 65535, Value = c.Port, Width = 100 };
             side = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 100 };
@@ -1426,18 +1550,21 @@ namespace KMBridge
             autostart = new CheckBox { Text = "開機自動啟動", Checked = Config.AutoStart, AutoSize = true };
 
             AddRow(t, null, enabled);
-            AddRow(t, "Ubuntu 的 IP", host);
+            AddRow(t, "連線方式", how);
+            AddRow(t, "對方的 IP", host);
             AddRow(t, "密碼（兩台要一樣）", pw);
             AddRow(t, "連接埠（兩台要一樣）", port);
-            AddRow(t, "Ubuntu 的螢幕在這台的", side);
-            AddRow(t, "控制 Ubuntu 時滑鼠速度", speed);
+            AddRow(t, "另一台的螢幕在這台的", side);
+            AddRow(t, "控制另一台時滑鼠速度", speed);
             AddRow(t, null, clipboard);
             AddRow(t, null, autostart);
             var hint = new Label
             {
                 AutoSize = true, MaximumSize = new Size(440, 0), ForeColor = Color.DimGray,
-                Text = "Ubuntu 的 IP：在 Ubuntu 頂端列的滑鼠圖示選單裡看得到。\n" +
-                       "Ubuntu 那邊也要設定「Windows 在它的哪一邊」，通常是相反的方向。",
+                Text = "兩台中一台選「等對方連過來」，另一台選「連到對方」並填它的 IP。\n" +
+                       "這台的 IP：" + LocalIPs() + "\n" +
+                       "Ubuntu 的 IP 在它頂端列的滑鼠圖示選單裡看得到。\n" +
+                       "另一台也要設定「這台在它的哪一邊」，通常是相反的方向。",
             };
             t.Controls.Add(hint);
             t.SetColumnSpan(hint, 2);
@@ -1455,6 +1582,18 @@ namespace KMBridge
             Result = c.Clone();
         }
 
+        static string LocalIPs()
+        {
+            var list = new List<string>();
+            try
+            {
+                foreach (var a in Dns.GetHostAddresses(Dns.GetHostName()))
+                    if (a.AddressFamily == AddressFamily.InterNetwork && Link.IsPrivate(a)) list.Add(a.ToString());
+            }
+            catch (Exception) { }
+            return list.Count > 0 ? string.Join("、", list.ToArray()) : "（找不到區網 IP）";
+        }
+
         static void AddRow(TableLayoutPanel t, string label, Control c)
         {
             c.Margin = new Padding(3, 5, 3, 5);
@@ -1470,16 +1609,22 @@ namespace KMBridge
 
         void OnOk()
         {
-            string h = host.Text.Trim();
+            bool listen = how.SelectedIndex == 0;
+            string h = listen ? "" : host.Text.Trim();
             IPAddress a;
             if (IPAddress.TryParse(h, out a) && !Link.IsPrivate(a))
             {
                 MessageBox.Show(this, "只能連同一個區網裡的電腦（例如 192.168.x.x、10.x.x.x）。", Program.Title);
                 return;
             }
-            if (enabled.Checked && (h.Length == 0 || pw.Text.Length == 0))
+            if (enabled.Checked && !listen && h.Length == 0)
             {
-                MessageBox.Show(this, "請填 Ubuntu 的 IP 和密碼。", Program.Title);
+                MessageBox.Show(this, "請填對方的 IP。", Program.Title);
+                return;
+            }
+            if (enabled.Checked && pw.Text.Length == 0)
+            {
+                MessageBox.Show(this, "請填密碼（兩台要一樣）。", Program.Title);
                 return;
             }
             Result.Enabled = enabled.Checked;
