@@ -46,6 +46,15 @@ const SIDE_NAMES = {right: '右邊', left: '左邊', top: '上面', bottom: '下
 const STATE_COLORS = {off: '#9a9996', error: '#f66151', waiting: '#9a9996', connected: '#57e389', active: '#62a0ea'};
 const STATE_LABELS = {off: '⚪', error: '🔴', waiting: '⚪', connected: '🟢', active: '🔵'};
 
+// 記錄（看得到：journalctl -b /usr/bin/gnome-shell | grep KMBridge）
+function log(msg) {
+    console.log(`KMBridge: ${msg}`);
+}
+
+function sameMons(a, b) {
+    return a.length === b.length && a.every((m, i) => m.every((v, j) => v === b[i][j]));
+}
+
 function validMons(mons) {
     if (!Array.isArray(mons))
         return [];
@@ -89,10 +98,17 @@ class Bridge {
             else
                 this._emitStatus();
         });
+        this._lastMons = this._localMons();
         this._monitorsId = Main.layoutManager.connect('monitors-changed', () => {
+            // 這個通知在螢幕排列沒變時也會來（例如螢幕省電喚醒），真的變了才處理
+            const mons = this._localMons();
+            if (sameMons(mons, this._lastMons))
+                return;
+            this._lastMons = mons;
+            log(`local monitors ${JSON.stringify(mons)}`);
             // 控制中螢幕排列變了（接上／拔掉延伸螢幕）：先把控制權還回來，免得位置全亂
-            this._leaveRemote(true);
-            this._link?.send({t: 'screen', mons: this._localMons()});
+            this._leaveRemote(true, undefined, 'local-monitors-changed');
+            this._link?.send({t: 'screen', mons});
         });
         this._selection = global.display.get_selection();
         this._selectionId = this._selection.connect('owner-changed', (sel, type) => {
@@ -108,7 +124,7 @@ class Bridge {
 
     stop() {
         this._onStatus = () => {};     // 關閉時不要跳「連線中斷」通知
-        this._leaveRemote(true);
+        this._leaveRemote(true, undefined, 'extension-stop');
         this._endControlled();
         GLib.source_remove(this._pollId);
         this._settings.disconnect(this._settingsId);
@@ -283,7 +299,7 @@ class Bridge {
     }
 
     _restart() {
-        this._leaveRemote(true);
+        this._leaveRemote(true, undefined, 'settings-changed');
         this._stopNet();
         this._startNet();
     }
@@ -323,7 +339,7 @@ class Bridge {
     _onReady(link, hello) {
         this._pending.delete(link);
         if (this._link) {
-            this._leaveRemote(false);
+            this._leaveRemote(false, undefined, 'peer-reconnected');
             this._endControlled();
             const old = this._link;
             this._link = null;
@@ -333,6 +349,8 @@ class Bridge {
         this._note = '';
         this._peerName = typeof hello.name === 'string' && hello.name ? hello.name : link.peerAddress;
         this._remoteMons = validMons(hello.mons);
+        log(`connected to ${this._peerName} (${hello.os}); local ${JSON.stringify(this._localMons())} ` +
+            `remote ${JSON.stringify(this._remoteMons)}`);
         this._lastClip = null;
         this._readClipboard(false);     // 記住目前的剪貼簿，不要一連上就蓋掉對方的
         this._emitStatus();
@@ -353,26 +371,33 @@ class Bridge {
             return;
         }
         this._link = null;
-        this._leaveRemote(false);
+        this._leaveRemote(false, undefined, 'disconnected');
         this._endControlled();
         this._emitStatus();
     }
 
     _onMessage(msg) {
         switch (msg.t) {
-        case 'screen':
-            // 另一台的螢幕排列變了：控制中的話先把控制權還回來
-            this._leaveRemote(true);
-            this._remoteMons = validMons(msg.mons);
+        case 'screen': {
+            // 另一台的螢幕排列真的變了：控制中的話先把控制權還回來
+            const mons = validMons(msg.mons);
+            log(`peer monitors ${JSON.stringify(mons)}${sameMons(mons, this._remoteMons) ? ' (same)' : ''}`);
+            if (sameMons(mons, this._remoteMons))
+                break;
+            this._leaveRemote(true, undefined, 'peer-monitors-changed');
+            this._remoteMons = mons;
             break;
+        }
         case 'enter':
+            log(`peer enters at ${msg.x},${msg.y} (was ${this._mode})`);
             // 兩邊同時想控制對方：讓給對方
-            this._leaveRemote(false);
+            this._leaveRemote(false, undefined, 'peer-entered');
             this._mode = 'controlled';
             this._inject(msg);
             this._emitStatus();
             break;
         case 'leave':
+            log('peer leaves');
             this._endControlled();
             this._emitStatus();
             break;
@@ -463,6 +488,8 @@ class Bridge {
         this._heldKeys.clear();
         this._heldButtons.clear();
         this._wheelAcc = {x: 0, y: 0};
+        // 對方剛把游標留在邊緣：要先離開邊緣，碰到才算要切換，不然會馬上被彈回去
+        this._edgeArmed = false;
     }
 
     // ───────────────────────── 控制對方 ─────────────────────────
@@ -478,7 +505,9 @@ class Bridge {
         if (mods & BUTTON_MASK)       // 拖曳中不切換
             return;
         const local = bbox(this._localMons());
-        if (atEdge(this._side(), local, x, y))
+        if (!atEdge(this._side(), local, x, y))
+            this._edgeArmed = true;
+        else if (this._edgeArmed !== false)
             this._enterRemote(x, y);
     }
 
@@ -499,6 +528,8 @@ class Bridge {
         this._sentX = Math.round(rx);
         this._sentY = Math.round(ry);
         this._link.send({t: 'enter', x: this._sentX, y: this._sentY});
+        log(`enter from local ${x},${y} -> remote ${this._sentX},${this._sentY}; ` +
+            `local ${JSON.stringify(this._localMons())} remote ${JSON.stringify(this._remoteMons)}`);
 
         this._cursor.set_pointer_visible(false);
         this._lastX = x;
@@ -508,9 +539,11 @@ class Bridge {
     }
 
     // sendLeave：要不要通知對方（連線斷了就不用）；f：從哪個位置回來（undefined＝游標留在中間）
-    _leaveRemote(sendLeave, f) {
+    _leaveRemote(sendLeave, f, why = '') {
         if (this._mode !== 'controlling')
             return;
+        log(`leave (${why}) at remote ${Math.round(this._vx)},${Math.round(this._vy)}` +
+            (f !== undefined ? ` exit ${f.toFixed(3)}` : ''));
         this._mode = 'local';
         if (sendLeave && this._link) {
             for (const c of this._fwdKeys)
@@ -577,7 +610,7 @@ class Bridge {
     _moveVirtual(dx, dy) {
         const r = step(this._side(), this._remoteMons, this._vx, this._vy, dx, dy);
         if (r.exit !== undefined) {
-            this._leaveRemote(true, r.exit);
+            this._leaveRemote(true, r.exit, 'edge');
             return;
         }
         this._vx = r.x;
@@ -622,7 +655,7 @@ class Bridge {
             if (event.type() === T.KEY_PRESS) {
                 if (c === KEY_ESC && KEY_CTRL.some(k => this._fwdKeys.has(k)) &&
                     KEY_ALT.some(k => this._fwdKeys.has(k))) {
-                    this._leaveRemote(true);
+                    this._leaveRemote(true, undefined, 'ctrl-alt-esc');
                     break;
                 }
                 this._fwdKeys.add(c);

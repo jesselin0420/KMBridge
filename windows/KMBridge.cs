@@ -601,6 +601,48 @@ namespace KMBridge
     }
 
     // ───────────────────────── Windows API ─────────────────────────
+    // ───────────────────────── 記錄檔（%LOCALAPPDATA%\KMBridge\kmbridge.log） ─────────────────────────
+    static class Log
+    {
+        static readonly object gate = new object();
+        public static readonly string Path = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KMBridge", "kmbridge.log");
+
+        public static void Write(string msg)
+        {
+            try
+            {
+                lock (gate)
+                {
+                    Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Path));
+                    var fi = new FileInfo(Path);
+                    if (fi.Exists && fi.Length > 1024 * 1024)
+                    {
+                        File.Delete(Path + ".old");
+                        File.Move(Path, Path + ".old");
+                    }
+                    File.AppendAllText(Path, DateTime.Now.ToString("MM-dd HH:mm:ss.fff") + "  " + msg + "\r\n", Encoding.UTF8);
+                }
+            }
+            catch (Exception) { }
+        }
+
+        public static string Mons(List<int[]> mons)
+        {
+            if (mons == null) return "[]";
+            var parts = new List<string>();
+            foreach (var m in mons) parts.Add("[" + m[0] + "," + m[1] + "," + m[2] + "," + m[3] + "]");
+            return "[" + string.Join(",", parts.ToArray()) + "]";
+        }
+
+        public static void Open()
+        {
+            Write("open log");
+            try { System.Diagnostics.Process.Start("notepad.exe", "\"" + Path + "\""); }
+            catch (Exception) { }
+        }
+    }
+
     static class Native
     {
         public const int WH_KEYBOARD_LL = 13, WH_MOUSE_LL = 14;
@@ -653,6 +695,28 @@ namespace KMBridge
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
         [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, ref RECT rc, IntPtr data);
+        [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc proc, IntPtr data);
+
+        // 所有螢幕的實際像素範圍（x, y, 寬, 高），主螢幕不一定在第一個
+        public static List<int[]> Monitors()
+        {
+            var list = new List<int[]>();
+            MonitorEnumProc proc = delegate(IntPtr h, IntPtr hdc, ref RECT r, IntPtr d)
+            {
+                if (r.Right > r.Left && r.Bottom > r.Top)
+                    list.Add(new[] { r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top });
+                return true;
+            };
+            try { EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, proc, IntPtr.Zero); }
+            catch (Exception) { }
+            GC.KeepAlive(proc);
+            return list;
+        }
+
         public static void EnableDpiAwareness()
         {
             // 用實際像素座標，多螢幕、不同縮放比例時游標位置才會對
@@ -665,9 +729,10 @@ namespace KMBridge
         static readonly uint[] CursorIds = { 32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650, 32651 };
         static bool cursorsHidden;
 
-        public static void HideCursors()
+        // force：Windows 可能自己把游標載回來了，就算記得已經藏過也再藏一次
+        public static void HideCursors(bool force = false)
         {
-            if (cursorsHidden) return;
+            if (cursorsHidden && !force) return;
             var and = new byte[128];
             for (int i = 0; i < and.Length; i++) and[i] = 0xFF;
             IntPtr blank = CreateCursor(IntPtr.Zero, 0, 0, 32, 32, and, new byte[128]);
@@ -840,6 +905,7 @@ namespace KMBridge
             menu.Items.Add(enabledItem);
             menu.Items.Add("設定…", null, delegate { ShowSettings(); });
             menu.Items.Add("使用說明", null, delegate { ShowHelp(); });
+            menu.Items.Add("開啟記錄檔", null, delegate { Log.Open(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("結束", null, delegate { ExitThread(); });
 
@@ -855,9 +921,26 @@ namespace KMBridge
 
             mouseProc = MouseHook;
             keyProc = KeyHook;
-            var mod = Native.GetModuleHandle(null);
-            mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, mouseProc, mod, 0);
-            keyHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, keyProc, mod, 0);
+            InstallHooks();
+            Log.Write("start; monitors " + Log.Mons(localMons) + " side " + cfg.Side + (cfg.Listen ? " listen" : " dial " + cfg.Host));
+
+            // Windows 覺得攔截反應太慢時，會不通知就把它拿掉（之後就偵測不到邊緣、也擋不住本機滑鼠）。
+            // 每秒檢查：游標動了、攔截卻沒收到任何事件，就重新裝上
+            hookWatch = new System.Windows.Forms.Timer { Interval = 1000 };
+            hookWatch.Tick += delegate
+            {
+                Native.POINT p;
+                Native.GetCursorPos(out p);
+                bool moved = p.X != watchPos.X || p.Y != watchPos.Y;
+                watchPos = new Point(p.X, p.Y);
+                CheckMonitors("timer");   // 有時根本不會收到螢幕變更的通知
+                if (moved && Environment.TickCount - lastHookTick > 1500)
+                {
+                    Log.Write("mouse hook got no events while the cursor moved; reinstalling hooks");
+                    InstallHooks();
+                }
+            };
+            hookWatch.Start();
 
             connector = new Thread(ConnectLoop) { IsBackground = true, Name = "KMBridge connect" };
             connector.Start();
@@ -867,10 +950,25 @@ namespace KMBridge
                 ui.BeginInvoke((Action)ShowSettings);
         }
 
+        System.Windows.Forms.Timer hookWatch;
+        Point watchPos;
+        volatile int lastHookTick = Environment.TickCount;
+
+        void InstallHooks()
+        {
+            if (mouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(mouseHook);
+            if (keyHook != IntPtr.Zero) Native.UnhookWindowsHookEx(keyHook);
+            var mod = Native.GetModuleHandle(null);
+            mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, mouseProc, mod, 0);
+            keyHook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, keyProc, mod, 0);
+            lastHookTick = Environment.TickCount;
+        }
+
         protected override void ExitThreadCore()
         {
+            if (hookWatch != null) hookWatch.Stop();
             stopping = true;
-            LeaveRemote(true, double.NaN);
+            LeaveRemote(true, double.NaN, "exit");
             var l = link;
             if (l != null) l.Close();
             CloseIncoming();
@@ -938,7 +1036,7 @@ namespace KMBridge
         {
             c.Save();
             cfg = c;
-            LeaveRemote(true, double.NaN);
+            LeaveRemote(true, double.NaN, "settings-changed");
             var l = link;
             if (l != null) l.Close();   // 用新設定重新連線
             CloseIncoming();
@@ -1024,6 +1122,7 @@ namespace KMBridge
                     link = l;
                     connError = false;
                     reason = l.Run(this);
+                    Log.Write("link closed: " + reason);
                     OnDisconnected(l);
                 }
                 catch (Exception)
@@ -1101,6 +1200,7 @@ namespace KMBridge
         void RunIncoming(Link l)
         {
             string reason = l.Run(this);
+            Log.Write("incoming link closed: " + reason);
             lock (incoming) incoming.Remove(l);
             bool wasCurrent = link == l;
             OnDisconnected(l);
@@ -1132,7 +1232,7 @@ namespace KMBridge
             if (Interlocked.CompareExchange(ref link, null, l) != l) return;
 #pragma warning restore 420
             EndControlled();
-            Post(delegate { LeaveRemote(false, double.NaN); });
+            Post(delegate { LeaveRemote(false, double.NaN, "disconnected"); });
             UpdateStatus();
         }
 
@@ -1153,15 +1253,26 @@ namespace KMBridge
             {
                 // 對方重新連線：換成新的
                 EndControlled();
-                Post(delegate { LeaveRemote(false, double.NaN); });
+                Post(delegate { LeaveRemote(false, double.NaN, "peer-reconnected"); });
                 old.Close();
             }
             connError = false;
             remoteMons = ParseMons(hello);
+            Log.Write("connected to " + Link.Str(hello, "name") + " (" + Link.Str(hello, "os") + "); local " +
+                      Log.Mons(localMons) + " remote " + Log.Mons(remoteMons) + " side " + cfg.Side);
             string n = Link.Str(hello, "name");
             peerName = string.IsNullOrEmpty(n) ? cfg.Host : n;
             Post(delegate { lastClip = ReadClipboard(); });   // 記住目前的剪貼簿，不要一連上就蓋掉對方的
             UpdateStatus();
+        }
+
+        static bool SameMons(List<int[]> a, List<int[]> b)
+        {
+            if (a == null || b == null || a.Count != b.Count) return false;
+            for (int i = 0; i < a.Count; i++)
+                for (int j = 0; j < 4; j++)
+                    if (a[i][j] != b[i][j]) return false;
+            return true;
         }
 
         static List<int[]> ParseMons(Dictionary<string, object> m)
@@ -1193,16 +1304,22 @@ namespace KMBridge
             switch (Link.Str(msg, "t"))
             {
                 case "screen":
-                    // 另一台接上／拔掉延伸螢幕：控制中的話先把控制權還回來，免得位置全亂
-                    remoteMons = ParseMons(msg);
-                    Post(delegate { LeaveRemote(true, double.NaN); });
+                {
+                    // 另一台的螢幕排列真的變了（接上／拔掉延伸螢幕）：控制中的話先把控制權還回來
+                    var mons = ParseMons(msg);
+                    Log.Write("peer monitors " + Log.Mons(mons) + (SameMons(mons, remoteMons) ? " (same)" : ""));
+                    if (SameMons(mons, remoteMons)) break;
+                    remoteMons = mons;
+                    Post(delegate { LeaveRemote(true, double.NaN, "peer-monitors-changed"); });
                     break;
+                }
                 case "enter":
+                    Log.Write("peer enters at " + Link.Int(msg, "x") + "," + Link.Int(msg, "y") + " (mode " + mode + ")");
                     if (mode == Controlling)
                     {
                         // 兩邊同時想控制對方：讓給對方
                         int ex = Link.Int(msg, "x"), ey = Link.Int(msg, "y");
-                        Post(delegate { LeaveRemote(false, double.NaN); mode = Controlled; Native.MoveTo(ex, ey); UpdateStatus(); });
+                        Post(delegate { LeaveRemote(false, double.NaN, "peer-entered"); mode = Controlled; Native.MoveTo(ex, ey); UpdateStatus(); });
                         break;
                     }
                     mode = Controlled;
@@ -1210,6 +1327,7 @@ namespace KMBridge
                     UpdateStatus();
                     break;
                 case "leave":
+                    Log.Write("peer leaves");
                     EndControlled();
                     UpdateStatus();
                     break;
@@ -1254,31 +1372,55 @@ namespace KMBridge
             foreach (var b in heldButtons) Native.Button(b, false);
             heldKeys.Clear();
             heldButtons.Clear();
+            edgeArmed = false;   // 對方把游標留在邊緣：要先離開邊緣，碰到才算要切換
         }
 
+        volatile bool edgeArmed = true;
+
         // ── 螢幕 ──
+        // 直接問系統（不用 Screen.AllScreens：它會記住舊的清單，接上延伸螢幕後常常還是舊的）
         void RefreshLocalMons()
         {
-            var list = new List<int[]>();
-            foreach (var s in Screen.AllScreens)
-                list.Add(new[] { s.Bounds.X, s.Bounds.Y, s.Bounds.Width, s.Bounds.Height });
+            var list = Native.Monitors();
+            if (list.Count == 0)
+                foreach (var s in Screen.AllScreens)
+                    list.Add(new[] { s.Bounds.X, s.Bounds.Y, s.Bounds.Width, s.Bounds.Height });
             localMons = list;
         }
 
         void OnDisplayChanged(object sender, EventArgs e)
         {
             if (ui.InvokeRequired) { Post(delegate { OnDisplayChanged(sender, e); }); return; }
-            // 這台接上／拔掉延伸螢幕：控制中的話先把控制權還回來（Windows 這時也會把藏起來的游標載回來）
-            LeaveRemote(true, double.NaN);
+            CheckMonitors("display-changed");
+            // Windows 通知時新的排列有時還沒定下來，過一下再看一次
+            var t = new System.Windows.Forms.Timer { Interval = 1500 };
+            t.Tick += delegate { t.Stop(); t.Dispose(); CheckMonitors("display-changed-later"); };
+            t.Start();
+        }
+
+        // 螢幕排列真的變了才處理（這個通知在排列沒變時也常常來：螢幕省電、喚醒…）
+        bool CheckMonitors(string why)
+        {
+            var old = localMons;
             RefreshLocalMons();
+            if (SameMons(old, localMons))
+            {
+                if (why.StartsWith("display") && mode == Controlling) Native.HideCursors(true);   // Windows 可能把藏起來的游標載回來了
+                return false;
+            }
+            Log.Write("monitors (" + why + "): " + Log.Mons(localMons) + " (was " + Log.Mons(old) + ")");
+            // 這台接上／拔掉延伸螢幕：控制中的話先把控制權還回來
+            LeaveRemote(true, double.NaN, "local-monitors-changed");
             var l = link;
             if (l != null && l.Ready)
                 l.Send(new Dictionary<string, object> { { "t", "screen" }, { "mons", localMons } });
+            return true;
         }
 
         // ── 控制對方（低階鍵鼠攔截，在畫面執行緒上） ──
         IntPtr MouseHook(int nCode, IntPtr wParam, IntPtr lParam)
         {
+            lastHookTick = Environment.TickCount;
             if (nCode >= 0)
             {
                 var info = (Native.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(Native.MSLLHOOKSTRUCT));
@@ -1319,6 +1461,11 @@ namespace KMBridge
             if (DateTime.UtcNow.Ticks < cooldownUntil || ButtonsDown()) return;
             var c = cfg;
             var local = Geo.BBox(localMons);
+            if (!Geo.AtEdge(c.Side, local, x, y)) { edgeArmed = true; return; }
+            if (!edgeArmed) return;
+            // 真的要切換前再確認一次螢幕排列（游標可能在剛接上、還不知道的延伸螢幕上）
+            if (CheckMonitors("edge")) return;
+            local = Geo.BBox(localMons);
             if (!Geo.AtEdge(c.Side, local, x, y)) return;
 
             Geo.Entry(c.Side, local, rm, x, y, out vx, out vy);
@@ -1328,19 +1475,24 @@ namespace KMBridge
             fwdButtons.Clear();
             mode = Controlling;
             l.SendJson("{\"t\":\"enter\",\"x\":" + sentX + ",\"y\":" + sentY + "}");
+            Log.Write("enter from local " + x + "," + y + " -> remote " + sentX + "," + sentY +
+                      "; local " + Log.Mons(localMons) + " remote " + Log.Mons(rm));
 
             // 游標停在主螢幕中間（藏起來），之後每次移動量都是相對於它
             var pb = Screen.PrimaryScreen.Bounds;
             park = new Point(pb.X + pb.Width / 2, pb.Y + pb.Height / 2);
             Native.SetCursorPos(park.X, park.Y);
             Native.HideCursors();
+            Native.POINT now;
+            Native.GetCursorPos(out now);
+            Log.Write("park " + park.X + "," + park.Y + " cursor now " + now.X + "," + now.Y);
             UpdateStatus();
         }
 
         void RemoteMouse(int msg, Native.MSLLHOOKSTRUCT info)
         {
             var l = link;
-            if (l == null || !l.Ready) { LeaveRemote(false, double.NaN); return; }
+            if (l == null || !l.Ready) { LeaveRemote(false, double.NaN, "link-lost"); return; }
             switch (msg)
             {
                 case Native.WM_MOUSEMOVE:
@@ -1354,7 +1506,7 @@ namespace KMBridge
                     double f;
                     if (Geo.Step(c.Side, remoteMons, ref vx, ref vy, dx * c.Speed, dy * c.Speed, out f))
                     {
-                        LeaveRemote(true, f);
+                        LeaveRemote(true, f, "edge");
                         return;
                     }
                     int ix = (int)Math.Round(vx), iy = (int)Math.Round(vy);
@@ -1392,7 +1544,7 @@ namespace KMBridge
         void RemoteKey(Native.KBDLLHOOKSTRUCT info)
         {
             var l = link;
-            if (l == null || !l.Ready) { LeaveRemote(false, double.NaN); return; }
+            if (l == null || !l.Ready) { LeaveRemote(false, double.NaN, "link-lost"); return; }
             bool up = (info.flags & 0x80) != 0;
             bool ext = (info.flags & 0x01) != 0;
             int scan = (int)info.scanCode;
@@ -1404,7 +1556,7 @@ namespace KMBridge
             {
                 if (code == 1 && (fwdKeys.Contains(29) || fwdKeys.Contains(97)) && (fwdKeys.Contains(56) || fwdKeys.Contains(100)))
                 {
-                    LeaveRemote(true, double.NaN);   // Ctrl+Alt+Esc
+                    LeaveRemote(true, double.NaN, "ctrl-alt-esc");   // Ctrl+Alt+Esc
                     return;
                 }
                 fwdKeys.Add(code);
@@ -1417,9 +1569,11 @@ namespace KMBridge
         }
 
         // 交還控制權。f：從對方哪個位置回來（NaN＝游標留在原地）
-        void LeaveRemote(bool sendLeave, double f)
+        void LeaveRemote(bool sendLeave, double f, string why)
         {
             if (mode != Controlling) return;
+            Log.Write("leave (" + why + ") at remote " + (int)Math.Round(vx) + "," + (int)Math.Round(vy) +
+                      (double.IsNaN(f) ? "" : " exit " + f.ToString("0.000", CultureInfo.InvariantCulture)));
             mode = Local;
             var l = link;
             if (sendLeave && l != null)
