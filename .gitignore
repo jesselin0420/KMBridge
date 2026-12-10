@@ -1,0 +1,3 @@
+ubuntu/dist/
+windows/*.exe
+__pycache__/
