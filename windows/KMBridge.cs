@@ -1211,7 +1211,24 @@ namespace KMBridge
         readonly object xLock = new object();
         XferOut xOut;          // 正在送的
         XferIn xIn;            // 正在收的（連線執行緒）
-        volatile string lastXSig;   // 最後送出或收到的（避免來回一直送）
+        // 最後送出或收到的圖片／檔案（避免來回一直送），只在 XDedupMs 內有效：
+        // 不然同一個檔案傳過一次後，之後再複製它就永遠不會送了（都在畫面執行緒用）
+        string lastXSig;
+        int lastXTick;
+        const int XDedupMs = 3000;
+
+        bool DupX(string sig)
+        {
+            if (sig == lastXSig && unchecked(Environment.TickCount - lastXTick) < XDedupMs) return true;
+            MarkX(sig);
+            return false;
+        }
+
+        void MarkX(string sig)
+        {
+            lastXSig = sig;
+            lastXTick = Environment.TickCount;
+        }
 
         public App()
         {
@@ -1995,7 +2012,7 @@ namespace KMBridge
                     if (x.Kind == "image")
                     {
                         var png = File.ReadAllBytes(tops[0]);
-                        lastXSig = Xfer.ImageSig(png);
+                        MarkX(Xfer.ImageSig(png));
                         var d = new DataObject();
                         d.SetData("PNG", false, new MemoryStream(png));
                         using (var ms = new MemoryStream(png))
@@ -2007,7 +2024,7 @@ namespace KMBridge
                     {
                         var sc = new StringCollection();
                         sc.AddRange(tops.ToArray());
-                        lastXSig = "f:" + string.Join("\n", tops.ToArray());
+                        MarkX("f:" + string.Join("\n", tops.ToArray()));
                         Clipboard.SetFileDropList(sc);
                         if ((DateTime.UtcNow - x.Started).TotalSeconds > 1.5)
                             tray.ShowBalloonTip(3000, Program.Title, "收到 " + x.Count + " 個檔案／資料夾，可以貼上了", ToolTipIcon.Info);
@@ -2033,9 +2050,7 @@ namespace KMBridge
                 // 從另一台收到的（還在接收資料夾裡）不要再送回去：貼上時檔案總管會改剪貼簿，看起來像又複製了一次
                 string root = Xfer.RecvRoot.TrimEnd('\\') + "\\";
                 if (paths.TrueForAll(x => x.StartsWith(root, StringComparison.OrdinalIgnoreCase))) return true;
-                string sig = "f:" + string.Join("\n", paths.ToArray());
-                if (sig == lastXSig) return true;
-                lastXSig = sig;
+                if (DupX("f:" + string.Join("\n", paths.ToArray()))) return true;
                 // 資料夾可能很大，列檔案在背景做
                 new Thread(delegate()
                 {
@@ -2063,9 +2078,7 @@ namespace KMBridge
             if (hasText) return false;
             byte[] png = ReadClipboardPng();
             if (png == null) return false;
-            string isig = Xfer.ImageSig(png);
-            if (isig == lastXSig) return true;
-            lastXSig = isig;
+            if (DupX(Xfer.ImageSig(png))) return true;
             if (png.Length > Xfer.MaxImage) { Log.Write("not sending image: " + png.Length + " bytes"); return true; }
             StartOut(l, "image", new List<Xfer.Entry> { new Xfer.Entry { P = "image.png", N = png.Length } }, png, png.Length);
             return true;

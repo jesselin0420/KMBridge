@@ -40,6 +40,7 @@ const MAX_CLIP = 1024 * 1024;
 const CB = St.ClipboardType.CLIPBOARD;
 const FILES_MIME = 'x-special/gnome-copied-files';   // 檔案管理員複製檔案時用的格式
 const NOTIFY_AFTER_US = 1500 * 1000;                 // 傳超過這麼久才跳「收到檔案」通知
+const X_DEDUP_US = 3 * 1000 * 1000;                  // 同一份圖片／檔案幾秒內不重送（防止來回一直送）
 
 const textDecoder = new TextDecoder('utf-8');
 const textEncoder = new TextEncoder();
@@ -102,7 +103,8 @@ class Bridge {
         this._note = '';
         this._cooldownUntil = 0;
         this._lastClip = null;
-        this._lastXSig = null;         // 最後送出或收到的圖片／檔案（避免來回一直送）
+        this._lastXSig = null;         // 最後送出或收到的圖片／檔案（避免來回一直送，只在 X_DEDUP_US 內有效）
+        this._lastXTime = 0;
         this._xOut = null;             // 正在送的圖片／檔案
         this._xIn = null;              // 正在收的圖片／檔案
         this._heldKeys = new Set();    // 被控制時，對方按著的鍵（放開時要補）
@@ -835,10 +837,8 @@ class Bridge {
         const root = `${recvRoot().get_path()}/`;
         if (uris.every(u => (Gio.File.new_for_uri(u).get_path() ?? '').startsWith(root)))
             return true;
-        const sig = `f:${uris.join('\n')}`;
-        if (sig === this._lastXSig || !this._link)
+        if (!this._link || this._dupX(`f:${uris.join('\n')}`))
             return true;
-        this._lastXSig = sig;
         const list = listFiles(uris.map(u => Gio.File.new_for_uri(u)));
         if (list.error) {
             log(`not sending files: ${list.error}`);
@@ -859,15 +859,28 @@ class Bridge {
         const data = bytes.toArray();
         if (!data.length)
             return;
-        const sig = imageSig(data);
-        if (sig === this._lastXSig)
+        if (this._dupX(imageSig(data)))
             return;
-        this._lastXSig = sig;
         if (data.length > MAX_IMAGE) {
             log(`not sending image: ${data.length} bytes`);
             return;
         }
         this._startOut('image', data);
+    }
+
+    // 剛剛才送過或收到同一份（剪貼簿一次複製會通知好幾次、或是剛收到的又被當成新複製）就不送。
+    // 只看幾秒內：不然同一個檔案傳過一次後，之後再複製它就永遠不會送了。
+    _dupX(sig) {
+        const now = GLib.get_monotonic_time();
+        if (sig === this._lastXSig && now - this._lastXTime < X_DEDUP_US)
+            return true;
+        this._markX(sig);
+        return false;
+    }
+
+    _markX(sig) {
+        this._lastXSig = sig;
+        this._lastXTime = GLib.get_monotonic_time();
     }
 
     _startOut(kind, payload) {
@@ -886,13 +899,13 @@ class Bridge {
         const clip = St.Clipboard.get_default();
         if (x.kind === 'image') {
             const [, data] = tops[0].load_contents(null);
-            this._lastXSig = imageSig(data);
+            this._markX(imageSig(data));
             clip.set_content(CB, 'image/png', new GLib.Bytes(data));
             log(`received image (${data.length} bytes)`);
             return;
         }
         const uris = tops.map(f => f.get_uri());
-        this._lastXSig = `f:${uris.join('\n')}`;
+        this._markX(`f:${uris.join('\n')}`);
         clip.set_content(CB, FILES_MIME, new GLib.Bytes(textEncoder.encode(`copy\n${uris.join('\n')}`)));
         log(`received ${tops.length} files (${x.total} bytes)`);
         if (GLib.get_monotonic_time() - x.started > NOTIFY_AFTER_US)
