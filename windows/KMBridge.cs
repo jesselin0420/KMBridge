@@ -2024,6 +2024,9 @@ namespace KMBridge
             {
                 var paths = new List<string>();
                 foreach (string p in drop) paths.Add(p);
+                // 從另一台收到的（還在接收資料夾裡）不要再送回去：貼上時檔案總管會改剪貼簿，看起來像又複製了一次
+                string root = Xfer.RecvRoot.TrimEnd('\\') + "\\";
+                if (paths.TrueForAll(x => x.StartsWith(root, StringComparison.OrdinalIgnoreCase))) return true;
                 string sig = "f:" + string.Join("\n", paths.ToArray());
                 if (sig == lastXSig) return true;
                 lastXSig = sig;

@@ -25,7 +25,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Link, isPrivateAddress, bbox, atEdge, entryPoint, step, exitPoint} from './net.js';
-import {Outgoing, Incoming, listFiles, cleanRecv, MAX_IMAGE, MAX_FILES} from './xfer.js';
+import {Outgoing, Incoming, listFiles, cleanRecv, recvRoot, MAX_IMAGE, MAX_FILES} from './xfer.js';
 
 const EDGE_POLL_MS = 15;
 const COOLDOWN_US = 400 * 1000;
@@ -378,6 +378,8 @@ class Bridge {
 
     _onClose(link, reason) {
         this._pending.delete(link);
+        if (link === this._link)
+            log(`link closed: ${reason}`);
         if (reason === 'replaced')     // 另一台重新連線，新的已經接上了
             return;
         if (reason === 'bad-password')
@@ -794,6 +796,10 @@ class Bridge {
         const uris = lines.filter(l => l.startsWith('file://'));
         if (!uris.length)
             return false;
+        // 從另一台收到的（還在接收資料夾裡）不要再送回去
+        const root = `${recvRoot().get_path()}/`;
+        if (uris.every(u => (Gio.File.new_for_uri(u).get_path() ?? '').startsWith(root)))
+            return true;
         const sig = `f:${uris.join('\n')}`;
         if (sig === this._lastXSig || !this._link)
             return true;
