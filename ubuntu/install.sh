@@ -40,3 +40,7 @@ echo
 echo "安裝完成！"
 echo "請「登出再登入」一次（Ubuntu 要重新登入才會載入新的程式），"
 echo "之後在頂端列按滑鼠圖示 →「設定…」設定密碼和 Windows 在哪一邊。"
+if [[ -d "/usr/share/gnome-shell/extensions/$UUID" ]]; then
+    echo
+    echo "你有裝登入畫面版：請再執行一次 ./install-login-screen.sh，登入畫面才會用新的程式。"
+fi

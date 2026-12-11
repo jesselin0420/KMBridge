@@ -2,7 +2,17 @@
   "uuid": "kmbridge@jesselin0420.github.io",
   "name": "KMBridge 鍵鼠共用",
   "description": "同一個區網裡的 Ubuntu 和 Windows 共用鍵盤滑鼠：滑鼠移到螢幕邊緣就跑到另一台，文字剪貼簿自動同步。兩台都可以當主控。",
-  "shell-version": ["45", "46", "47", "48"],
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48"
+  ],
+  "session-modes": [
+    "user",
+    "unlock-dialog",
+    "gdm"
+  ],
   "settings-schema": "org.gnome.shell.extensions.kmbridge",
   "version": 1
 }

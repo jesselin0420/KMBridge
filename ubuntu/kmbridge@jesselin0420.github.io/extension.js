@@ -10,6 +10,10 @@
 // Wayland 不讓一般程式抓鍵鼠或模擬輸入，所以整個做在 GNOME Shell 擴充功能裡：
 //   - 控制對方：Main.pushModal 把所有鍵鼠事件抓過來、游標藏起來，轉送給另一台
 //   - 被控制：Clutter 虛擬輸入裝置（跟 GNOME 遠端桌面同一套）
+//
+// 鎖定畫面和開機登入畫面也會執行（metadata 的 session-modes），讓另一台的鍵鼠能過來打密碼：
+//   - 只能「被控制」，不能從這台控制對方；剪貼簿不同步；不顯示頂端列圖示和通知
+//   - 登入畫面是 gdm 帳號在跑，讀不到你的設定，改讀 LOGIN_CONF（由 install-login-screen.sh 產生）
 
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
@@ -27,6 +31,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import {Link, isPrivateAddress, bbox, atEdge, entryPoint, step, exitPoint} from './net.js';
 import {Outgoing, Incoming, listFiles, cleanRecv, recvRoot, MAX_IMAGE, MAX_FILES} from './xfer.js';
 
+const LOGIN_CONF = GLib.getenv('KMBRIDGE_LOGIN_CONF') || '/etc/kmbridge/login-screen.json';   // 環境變數只給測試用
 const EDGE_POLL_MS = 15;
 const COOLDOWN_US = 400 * 1000;
 const RETRY_SECONDS = 2;           // 主動連線失敗後幾秒再試
@@ -65,6 +70,11 @@ const STATE_LABELS = {off: '⚪', error: '🔴', waiting: '⚪', connected: '�
 // 記錄（看得到：journalctl -b /usr/bin/gnome-shell | grep KMBridge）
 function log(msg) {
     console.log(`KMBridge: ${msg}`);
+}
+
+// 鎖定畫面或登入畫面
+function restricted() {
+    return Main.sessionMode.isLocked || Main.sessionMode.isGreeter;
 }
 
 function sameMons(a, b) {
@@ -134,6 +144,14 @@ class Bridge {
             if (type === Meta.SelectionType.SELECTION_CLIPBOARD)
                 this._readClipboard(true);
         });
+        this._sessionId = Main.sessionMode.connect('updated', () => {
+            if (!restricted())
+                return;
+            // 鎖定了：正在控制對方就收回來，傳到一半的剪貼簿檔案停掉
+            this._leaveRemote(true, undefined, 'locked');
+            this._stopXfer();
+            this._emitStatus();
+        });
         this._pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, EDGE_POLL_MS, () => {
             this._pollEdge();
             return GLib.SOURCE_CONTINUE;
@@ -148,6 +166,7 @@ class Bridge {
         GLib.source_remove(this._pollId);
         this._settings.disconnect(this._settingsId);
         Main.layoutManager.disconnect(this._monitorsId);
+        Main.sessionMode.disconnect(this._sessionId);
         this._selection.disconnect(this._selectionId);
         this._stopXfer();
         this._stopNet();
@@ -288,11 +307,18 @@ class Bridge {
         try {
             this._service.add_inet_port(this._settings.get_int('port'), null);
         } catch (e) {
+            // 被占用：可能是剛登入時登入畫面那份還沒關掉，過一下再試
             this._service = null;
             this._note = 'port-busy';
             this._emitStatus();
+            this._listenRetryId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, RETRY_SECONDS, () => {
+                this._listenRetryId = 0;
+                this._listen();
+                return GLib.SOURCE_REMOVE;
+            });
             return;
         }
+        this._note = '';
         this._service.connect('incoming', (svc, conn) => {
             this._onIncoming(conn);
             return true;
@@ -307,6 +333,10 @@ class Bridge {
         if (this._retryId) {
             GLib.source_remove(this._retryId);
             this._retryId = 0;
+        }
+        if (this._listenRetryId) {
+            GLib.source_remove(this._listenRetryId);
+            this._listenRetryId = 0;
         }
         if (this._service) {
             this._service.stop();
@@ -429,7 +459,7 @@ class Bridge {
                 this._inject(msg);
             break;
         case 'clip':
-            if (typeof msg.text === 'string' && this._settings.get_boolean('clipboard')) {
+            if (typeof msg.text === 'string' && this._clipOn()) {
                 this._lastClip = msg.text;
                 St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, msg.text);
             }
@@ -437,7 +467,7 @@ class Bridge {
         case 'xstart':
             this._xIn?.abort();
             this._xIn = null;
-            if (!this._settings.get_boolean('clipboard'))
+            if (!this._clipOn())
                 break;
             try {
                 this._xIn = new Incoming(msg);
@@ -562,7 +592,7 @@ class Bridge {
     _pollEdge() {
         if (this._mode !== 'local' || !this._link || !this._remoteMons.length)
             return;
-        if (Main.modalCount > 0 || Main.sessionMode.isLocked)
+        if (Main.modalCount > 0 || restricted())
             return;
         if (GLib.get_monotonic_time() < this._cooldownUntil)
             return;
@@ -762,8 +792,13 @@ class Bridge {
 
     // ───────────────────────── 剪貼簿 ─────────────────────────
 
+    // 鎖定／登入畫面不同步剪貼簿：別人不能趁鎖定時拿走或塞東西進來
+    _clipOn() {
+        return this._settings.get_boolean('clipboard') && !restricted();
+    }
+
     _readClipboard(send) {
-        if (!this._link || !this._settings.get_boolean('clipboard'))
+        if (!this._link || !this._clipOn())
             return;
         const clip = St.Clipboard.get_default();
         if (send) {
@@ -929,7 +964,7 @@ class Indicator extends PanelMenu.Button {
         // 連上／斷線時跳通知（剛啟動時不跳）
         const was = this._lastState === 'connected' || this._lastState === 'active';
         const now = state === 'connected' || state === 'active';
-        if (this._lastState !== null && was !== now && state !== 'off')   // 自己關掉的不用通知
+        if (this._lastState !== null && was !== now && state !== 'off' && !restricted())   // 自己關掉的不用通知
             Main.notify('鍵鼠共用', now ? `已連線 ${bridge.peerName}` : `跟 ${this._lastPeer} 的連線中斷了`);
         this._lastState = state;
         if (now)
@@ -958,17 +993,62 @@ class Indicator extends PanelMenu.Button {
 
 export default class KMBridgeExtension extends Extension {
     enable() {
-        this._indicator = new Indicator(this);
-        Main.panel.addToStatusArea(this.uuid, this._indicator);
-        this._bridge = new Bridge(this.getSettings(), bridge => this._indicator?.setStatus(bridge));
+        const greeter = Main.sessionMode.isGreeter;
+        if (!greeter) {
+            this._indicator = new Indicator(this);
+            Main.panel.addToStatusArea(this.uuid, this._indicator);
+            this._updateIndicator();
+            this._sessionId = Main.sessionMode.connect('updated', () => this._updateIndicator());
+        }
+        const settings = greeter ? this._loginScreenSettings() : this.getSettings();
+        this._bridge = new Bridge(settings, bridge => this._indicator?.setStatus(bridge));
         this._bridge.start();
-        this._indicator.setStatus(this._bridge);
+        this._indicator?.setStatus(this._bridge);
     }
 
     disable() {
+        if (this._sessionId) {
+            Main.sessionMode.disconnect(this._sessionId);
+            this._sessionId = 0;
+        }
         this._bridge?.stop();
         this._bridge = null;
         this._indicator?.destroy();
         this._indicator = null;
+    }
+
+    // 鎖定時把頂端列圖示藏起來
+    _updateIndicator() {
+        if (this._indicator)
+            this._indicator.container.visible = !restricted();
+    }
+
+    // 登入畫面：設定只放在記憶體裡（gdm 帳號不保存），內容來自 LOGIN_CONF
+    _loginScreenSettings() {
+        const source = Gio.SettingsSchemaSource.new_from_directory(
+            this.dir.get_child('schemas').get_path(), Gio.SettingsSchemaSource.get_default(), false);
+        const settings = new Gio.Settings({
+            settings_schema: source.lookup(this.metadata['settings-schema'], true),
+            backend: Gio.memory_settings_backend_new(),
+        });
+        let conf = {};
+        try {
+            const [, bytes] = Gio.File.new_for_path(LOGIN_CONF).load_contents(null);
+            conf = JSON.parse(textDecoder.decode(bytes));
+        } catch (e) {
+            log(`login screen: cannot read ${LOGIN_CONF}: ${e.message}`);
+        }
+        settings.set_boolean('enabled', conf.enabled === true);
+        settings.set_boolean('clipboard', false);
+        for (const key of ['password', 'peer-host', 'side']) {
+            if (typeof conf[key] === 'string')
+                settings.set_string(key, conf[key]);
+        }
+        if (Number.isInteger(conf.port) && conf.port >= 1024 && conf.port <= 65535)
+            settings.set_int('port', conf.port);
+        if (typeof conf.speed === 'number' && conf.speed >= 0.3 && conf.speed <= 4)
+            settings.set_double('speed', conf.speed);
+        log(`login screen mode (${conf.enabled === true ? 'enabled' : 'disabled'})`);
+        return settings;
     }
 }
