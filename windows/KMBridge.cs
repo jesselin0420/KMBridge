@@ -330,17 +330,18 @@ namespace KMBridge
                     if (lineBuf.Length > (Ready ? 4 * 1024 * 1024 : 65536)) return Ready ? "closed" : "bad-password";
 
                     n = ns.Read(buf, 0, buf.Length);
-                    if (n <= 0) return "closed";
+                    if (n <= 0) { Log.Write("link: peer closed the connection (EOF)"); return "closed"; }
                     chunk = recvCipher.Process(buf, 0, n);
                 }
             }
             catch (IOException e)
             {
                 var se = e.InnerException as SocketException;
+                Log.Write("link: read failed: " + (se != null ? se.SocketErrorCode + " " : "") + e.Message);
                 return se != null && se.SocketErrorCode == SocketError.TimedOut ? "timeout" : "closed";
             }
-            catch (ObjectDisposedException) { return "closed"; }
-            catch (SocketException) { return "closed"; }
+            catch (ObjectDisposedException) { Log.Write("link: socket closed locally"); return "closed"; }
+            catch (SocketException e) { Log.Write("link: socket error: " + e.SocketErrorCode + " " + e.Message); return "closed"; }
             finally
             {
                 Close();
@@ -393,7 +394,12 @@ namespace KMBridge
                     ns.Write(data, 0, data.Length);
                 }
             }
-            catch (Exception) { Close(); }
+            catch (Exception e)
+            {
+                var se = e.InnerException as SocketException;
+                if (!closed) Log.Write("link: send failed: " + (se != null ? se.SocketErrorCode + " " : "") + e.Message);
+                Close();
+            }
         }
 
         public void Close()

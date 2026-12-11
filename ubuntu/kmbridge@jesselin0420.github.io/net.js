@@ -234,12 +234,15 @@ export class Link {
             try {
                 bytes = stream.read_bytes_finish(res);
             } catch (e) {
+                if (!this._closed)
+                    log(`KMBridge: read failed: ${e.message}`);
                 this.close(this._closed ? 'stopped' : 'closed');
                 return;
             }
             if (this._closed)
                 return;
             if (bytes.get_size() === 0) {
+                log('KMBridge: peer closed the connection (EOF)');
                 this.close('closed');
                 return;
             }
@@ -378,6 +381,8 @@ export class Link {
             try {
                 n = stream.write_bytes_finish(res);
             } catch (e) {
+                if (!this._closed)
+                    log(`KMBridge: send failed: ${e.message}`);
                 this.close(this._closed ? 'stopped' : 'closed');
                 return;
             }
