@@ -582,6 +582,7 @@ namespace KMBridge
             if (vk == VK_NUMLOCK) return 69;
             if (vk == VK_PAUSE) return 119;
             if (vk == VK_SNAPSHOT) return 99;
+            if (scan == 0x36) return 54;   // 右 Shift：低階鍵盤攔截給的是帶延伸旗標的 0x36
             int code;
             return toEvdev.TryGetValue((extended ? 0x100 : 0) | (scan & 0xFF), out code) ? code : 0;
         }
@@ -1549,7 +1550,8 @@ namespace KMBridge
             bool ext = (info.flags & 0x01) != 0;
             int scan = (int)info.scanCode;
             if (scan == 0x21D) return;                          // AltGr 附帶的假 Ctrl
-            if (ext && (scan == 0x2A || scan == 0x36)) return;  // 數字鍵盤附帶的假 Shift
+            // 數字鍵盤附帶的假 Shift 是「延伸的左 Shift」（E0 2A）；右 Shift 在這裡本來就帶延伸旗標，不能丟
+            if (ext && scan == 0x2A) return;
             int code = Keymap.ToEvdev(scan, ext, (int)info.vkCode);
             if (code == 0) return;
             if (!up)
