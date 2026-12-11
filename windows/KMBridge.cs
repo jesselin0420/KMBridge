@@ -2049,8 +2049,16 @@ namespace KMBridge
                 foreach (string p in drop) paths.Add(p);
                 // 從另一台收到的（還在接收資料夾裡）不要再送回去：貼上時檔案總管會改剪貼簿，看起來像又複製了一次
                 string root = Xfer.RecvRoot.TrimEnd('\\') + "\\";
-                if (paths.TrueForAll(x => x.StartsWith(root, StringComparison.OrdinalIgnoreCase))) return true;
-                if (DupX("f:" + string.Join("\n", paths.ToArray()))) return true;
+                if (paths.TrueForAll(x => x.StartsWith(root, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Log.Write("not sending files: received from peer");
+                    return true;
+                }
+                if (DupX("f:" + string.Join("\n", paths.ToArray())))
+                {
+                    Log.Write("not sending files: same as just now");
+                    return true;
+                }
                 // 資料夾可能很大，列檔案在背景做
                 new Thread(delegate()
                 {
@@ -2059,7 +2067,7 @@ namespace KMBridge
                     var list = Xfer.ListFiles(paths, out total, out error);
                     if (list == null)
                     {
-                        Log.Write("not sending files: " + error);
+                        Log.Write("not sending files: " + error + " (" + string.Join(" | ", paths.ToArray()) + ")");
                         if (error == "too-big" || error == "too-many")
                             Post(delegate {
                                 tray.ShowBalloonTip(3000, Program.Title, error == "too-big"

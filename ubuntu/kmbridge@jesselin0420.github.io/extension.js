@@ -835,10 +835,16 @@ class Bridge {
             return false;
         // 從另一台收到的（還在接收資料夾裡）不要再送回去
         const root = `${recvRoot().get_path()}/`;
-        if (uris.every(u => (Gio.File.new_for_uri(u).get_path() ?? '').startsWith(root)))
+        if (uris.every(u => (Gio.File.new_for_uri(u).get_path() ?? '').startsWith(root))) {
+            log('not sending files: received from peer');
             return true;
-        if (!this._link || this._dupX(`f:${uris.join('\n')}`))
+        }
+        if (!this._link)
             return true;
+        if (this._dupX(`f:${uris.join('\n')}`)) {
+            log('not sending files: same as just now');
+            return true;
+        }
         const list = listFiles(uris.map(u => Gio.File.new_for_uri(u)));
         if (list.error) {
             log(`not sending files: ${list.error}`);
