@@ -30,7 +30,7 @@
     </key>
     <key name="clipboard" type="b">
       <default>true</default>
-      <summary>同步文字剪貼簿</summary>
+      <summary>同步剪貼簿（文字、圖片、檔案）</summary>
     </key>
     <key name="speed" type="d">
       <range min="0.3" max="4.0"/>

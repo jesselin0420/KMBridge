@@ -2,7 +2,7 @@
 //
 // 同一個區網裡的兩台電腦（這台 Windows 和另一台 Windows 或 Ubuntu）共用鍵盤滑鼠：
 //   - 哪一台的滑鼠移到「對方那一邊」的螢幕邊緣，就變成控制另一台；移回來就還回去（兩台都能當主控）
-//   - 文字剪貼簿自動同步
+//   - 剪貼簿自動同步：文字、圖片、檔案
 //   - Ctrl+Alt+Esc：控制對方時，緊急收回控制權
 //
 // 連線：一台「等對方連過來」（設定裡不填 IP），另一台填它的 IP 連過去（連接埠預設 24860）；
@@ -14,8 +14,10 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -344,6 +346,10 @@ namespace KMBridge
                 Close();
             }
         }
+
+        // 還沒送出去的位元組（傳檔案時用來控制速度）
+        public int Pending { get { return Thread.VolatileRead(ref pending); } }
+        public bool Closed { get { return closed; } }
 
         public void Send(Dictionary<string, object> msg)
         {
@@ -835,6 +841,323 @@ namespace KMBridge
         }
     }
 
+    // ───────────────────────── 剪貼簿的圖片和檔案（協定在 net.js 開頭） ─────────────────────────
+    // 送：背景執行緒一小塊一小塊讀檔送出；連線上還有很多沒送出去的資料時先等，滑鼠鍵盤才不會被塞住
+    // 收：寫到 %LOCALAPPDATA%\KMBridge\recv\<id>\，收完才放進剪貼簿；上一次收的會刪掉
+    static class Xfer
+    {
+        public const long MaxImage = 50L * 1024 * 1024, MaxFiles = 500L * 1024 * 1024;
+        public const int MaxEntries = 5000, Chunk = 48 * 1024, PendingLimit = 256 * 1024;
+
+        public class Entry { public string P; public long N; public bool Dir; public string Source; }
+
+        class LimitException : Exception { public LimitException(string m) : base(m) { } }
+
+        public static string RecvRoot
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KMBridge", "recv"); }
+        }
+
+        public static string NewId() { return Guid.NewGuid().ToString("N").Substring(0, 16); }
+
+        // 列出要送的：資料夾往下全部列出（資料夾排在內容前面）。error：too-big / too-many / read-failed / empty
+        public static List<Entry> ListFiles(IList<string> paths, out long total, out string error)
+        {
+            var list = new List<Entry>();
+            total = 0;
+            error = null;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (var path in paths)
+                {
+                    string full = path.TrimEnd('\\', '/');
+                    string name = Path.GetFileName(full);
+                    if (string.IsNullOrEmpty(name)) continue;   // 整個磁碟機不送
+                    string unique = name;
+                    for (int i = 2; seen.Contains(unique); i++) unique = name + " (" + i + ")";
+                    seen.Add(unique);
+                    Walk(full, unique, list, ref total);
+                }
+            }
+            catch (LimitException e) { error = e.Message; return null; }
+            catch (Exception) { error = "read-failed"; return null; }
+            if (list.Count == 0) { error = "empty"; return null; }
+            return list;
+        }
+
+        static void Walk(string full, string rel, List<Entry> list, ref long total)
+        {
+            if (list.Count >= MaxEntries) throw new LimitException("too-many");
+            if (Directory.Exists(full))
+            {
+                list.Add(new Entry { P = rel, Dir = true });
+                var names = new List<string>();
+                foreach (var e in Directory.GetFileSystemEntries(full)) names.Add(Path.GetFileName(e));
+                names.Sort(StringComparer.Ordinal);
+                foreach (var n in names) Walk(Path.Combine(full, n), rel + "/" + n, list, ref total);
+            }
+            else if (File.Exists(full))
+            {
+                long n = new FileInfo(full).Length;
+                total += n;
+                if (total > MaxFiles) throw new LimitException("too-big");
+                list.Add(new Entry { P = rel, N = n, Source = full });
+            }
+        }
+
+        static readonly HashSet<string> Reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        };
+
+        // 對方給的檔名（路徑的一段）：Windows 不能用的字元換成 _；不能跳出接收資料夾
+        public static string SafePart(string part)
+        {
+            if (string.IsNullOrEmpty(part) || part == "." || part == ".." || part.Length > 255) return null;
+            var sb = new StringBuilder();
+            foreach (char ch in part) sb.Append(ch < 32 || "<>:\"|?*\\/".IndexOf(ch) >= 0 ? '_' : ch);
+            string s = sb.ToString().TrimEnd(' ', '.');
+            if (s.Length == 0) s = "_";
+            if (Reserved.Contains(s.Split('.')[0])) s = "_" + s;
+            return s;
+        }
+
+        public static void Delete(string dir)
+        {
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+            catch (Exception) { }
+        }
+
+        // 接收資料夾裡除了 keepId 以外的都刪掉（上一次收的）
+        public static void CleanRecv(string keepId)
+        {
+            try
+            {
+                foreach (var d in Directory.GetDirectories(RecvRoot))
+                    if (!string.Equals(Path.GetFileName(d), keepId, StringComparison.OrdinalIgnoreCase)) Delete(d);
+            }
+            catch (Exception) { }
+        }
+
+        // 圖片的簡單指紋：自己放進剪貼簿的圖片，剪貼簿變了的通知回來時不要再送回去
+        public static string ImageSig(byte[] a)
+        {
+            uint h = 2166136261;
+            int step = Math.Max(1, a.Length / 4096);
+            for (int i = 0; i < a.Length; i += step) h = unchecked((h ^ a[i]) * 16777619);
+            return "i:" + a.Length + ":" + h;
+        }
+
+        public static long Long(Dictionary<string, object> m, string key)
+        {
+            object v;
+            if (!m.TryGetValue(key, out v) || v == null) return -1;
+            try
+            {
+                double d = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                return d >= 0 && d <= 1e15 && Math.Floor(d) == d ? (long)d : -1;
+            }
+            catch (Exception) { return -1; }
+        }
+    }
+
+    class XferOut
+    {
+        public readonly string Id = Xfer.NewId();
+        public readonly long Total;
+        readonly Link link;
+        readonly string kind;
+        readonly List<Xfer.Entry> entries;
+        readonly byte[] data;
+        volatile bool cancelled;
+
+        // kind：image（data 是 PNG）或 files（entries 是 Xfer.ListFiles 的結果）
+        public XferOut(Link l, string kind, List<Xfer.Entry> entries, byte[] data, long total)
+        {
+            link = l;
+            this.kind = kind;
+            this.entries = entries;
+            this.data = data;
+            Total = total;
+            new Thread(Run) { IsBackground = true, Name = "KMBridge send files" }.Start();
+        }
+
+        public void Cancel() { cancelled = true; }
+
+        void Run()
+        {
+            bool ok = false;
+            try
+            {
+                var files = new List<Dictionary<string, object>>();
+                foreach (var e in entries)
+                    files.Add(e.Dir ? new Dictionary<string, object> { { "p", e.P }, { "dir", 1 } }
+                                    : new Dictionary<string, object> { { "p", e.P }, { "n", e.N } });
+                link.Send(new Dictionary<string, object> { { "t", "xstart" }, { "id", Id }, { "kind", kind }, { "files", files } });
+                if (data != null)
+                {
+                    for (int off = 0; off < data.Length; off += Xfer.Chunk)
+                    {
+                        if (!Wait()) return;
+                        SendChunk(data, off, Math.Min(Xfer.Chunk, data.Length - off));
+                    }
+                }
+                else
+                {
+                    var buf = new byte[Xfer.Chunk];
+                    foreach (var e in entries)
+                    {
+                        if (e.Dir || e.N == 0) continue;
+                        using (var fs = new FileStream(e.Source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                        {
+                            long left = e.N;
+                            while (left > 0)
+                            {
+                                if (!Wait()) return;
+                                int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, left));
+                                if (n <= 0) return;   // 檔案在送的時候變小了
+                                SendChunk(buf, 0, n);
+                                left -= n;
+                            }
+                        }
+                    }
+                }
+                ok = true;
+            }
+            catch (Exception) { }
+            finally
+            {
+                if (!link.Closed) link.SendJson("{\"t\":\"" + (ok ? "xend" : "xcancel") + "\",\"id\":\"" + Id + "\"}");
+                Log.Write("sent " + kind + " " + (ok ? "ok" : "cancelled") + " (" + Total + " bytes)");
+            }
+        }
+
+        bool Wait()
+        {
+            while (link.Pending > Xfer.PendingLimit)
+            {
+                if (cancelled || link.Closed) return false;
+                Thread.Sleep(5);
+            }
+            return !cancelled && !link.Closed;
+        }
+
+        void SendChunk(byte[] b, int off, int n)
+        {
+            link.SendJson("{\"t\":\"xdata\",\"id\":\"" + Id + "\",\"d\":\"" + Convert.ToBase64String(b, off, n) + "\"}");
+        }
+    }
+
+    class XferIn
+    {
+        public readonly string Id, Kind, Dir;
+        public readonly long Total;
+        public readonly DateTime Started = DateTime.UtcNow;
+        public readonly int Count;
+        readonly List<Xfer.Entry> entries = new List<Xfer.Entry>();   // P：接收資料夾裡的相對路徑（\ 分隔）
+        int fi = -1;
+        FileStream outS;
+        long left;
+
+        // 檢查不過就丟例外（呼叫的人當作沒收到）
+        public XferIn(Dictionary<string, object> msg)
+        {
+            Id = Link.Str(msg, "id");
+            Kind = Link.Str(msg, "kind");
+            if (Id == null || Id.Length < 1 || Id.Length > 40) throw new InvalidDataException("bad id");
+            foreach (char ch in Id) if (!(ch < 128 && char.IsLetterOrDigit(ch))) throw new InvalidDataException("bad id");
+            if (Kind != "image" && Kind != "files") throw new InvalidDataException("bad kind");
+            object fo;
+            var files = msg.TryGetValue("files", out fo) ? fo as object[] : null;
+            if (files == null || files.Length == 0 || files.Length > Xfer.MaxEntries) throw new InvalidDataException("bad files");
+            var dirs = new HashSet<string>(StringComparer.Ordinal);
+            long total = 0;
+            foreach (var o in files)
+            {
+                var f = o as Dictionary<string, object>;
+                string p = f == null ? null : Link.Str(f, "p");
+                if (p == null || p.Length > 4096) throw new InvalidDataException("bad path");
+                var safe = new List<string>();
+                foreach (var part in p.Split('/'))
+                {
+                    string s = Xfer.SafePart(part);
+                    if (s == null) throw new InvalidDataException("bad path");
+                    safe.Add(s);
+                }
+                int slash = p.LastIndexOf('/');
+                if (slash > 0 && !dirs.Contains(p.Substring(0, slash))) throw new InvalidDataException("parent first");
+                var e = new Xfer.Entry { P = string.Join("\\", safe.ToArray()), Dir = Link.Int(f, "dir") != 0 };
+                if (e.Dir) dirs.Add(p);
+                else
+                {
+                    e.N = Xfer.Long(f, "n");
+                    if (e.N < 0) throw new InvalidDataException("bad size");
+                    total += e.N;
+                }
+                entries.Add(e);
+            }
+            if (total > (Kind == "image" ? Xfer.MaxImage : Xfer.MaxFiles)) throw new InvalidDataException("too big");
+            if (Kind == "image" && (entries.Count != 1 || entries[0].Dir)) throw new InvalidDataException("bad image");
+            Total = total;
+            Count = entries.FindAll(x => !x.P.Contains("\\")).Count;
+            Dir = Path.Combine(Xfer.RecvRoot, Id);
+            Xfer.Delete(Dir);
+            Directory.CreateDirectory(Dir);
+            foreach (var e in entries) if (e.Dir) Directory.CreateDirectory(Path.Combine(Dir, e.P));
+            Advance();
+        }
+
+        // 換到下一個要寫的檔案（大小 0 的直接建立）
+        void Advance()
+        {
+            for (;;)
+            {
+                fi++;
+                if (fi >= entries.Count) { outS = null; return; }
+                var e = entries[fi];
+                if (e.Dir) continue;
+                var s = new FileStream(Path.Combine(Dir, e.P), FileMode.CreateNew, FileAccess.Write);
+                if (e.N == 0) { s.Dispose(); continue; }
+                outS = s;
+                left = e.N;
+                return;
+            }
+        }
+
+        public void Write(string b64)
+        {
+            if (b64 == null) throw new InvalidDataException("bad data");
+            var data = Convert.FromBase64String(b64);
+            int off = 0;
+            while (off < data.Length)
+            {
+                if (outS == null) throw new InvalidDataException("too much data");
+                int n = (int)Math.Min(left, data.Length - off);
+                outS.Write(data, off, n);
+                off += n;
+                left -= n;
+                if (left == 0) { outS.Dispose(); Advance(); }
+            }
+        }
+
+        // 收完：回傳最上層的完整路徑（image 時就是那個 PNG）
+        public List<string> Finish()
+        {
+            if (outS != null || fi < entries.Count) throw new InvalidDataException("incomplete");
+            var tops = new List<string>();
+            foreach (var e in entries) if (!e.P.Contains("\\")) tops.Add(Path.Combine(Dir, e.P));
+            return tops;
+        }
+
+        public void Abort()
+        {
+            try { if (outS != null) outS.Dispose(); } catch (Exception) { }
+            outS = null;
+            Xfer.Delete(Dir);
+        }
+    }
+
     // ───────────────────────── 主程式 ─────────────────────────
     class App : ApplicationContext, ILinkHandler
     {
@@ -878,6 +1201,11 @@ namespace KMBridge
         readonly HashSet<int> heldButtons = new HashSet<int>();
 
         string lastClip;
+        // 剪貼簿的圖片和檔案
+        readonly object xLock = new object();
+        XferOut xOut;          // 正在送的
+        XferIn xIn;            // 正在收的（連線執行緒）
+        volatile string lastXSig;   // 最後送出或收到的（避免來回一直送）
 
         public App()
         {
@@ -1232,6 +1560,7 @@ namespace KMBridge
 #pragma warning disable 420   // volatile 欄位交給 Interlocked 用沒問題
             if (Interlocked.CompareExchange(ref link, null, l) != l) return;
 #pragma warning restore 420
+            StopXfer();
             EndControlled();
             Post(delegate { LeaveRemote(false, double.NaN, "disconnected"); });
             UpdateStatus();
@@ -1361,6 +1690,12 @@ namespace KMBridge
                 case "clip":
                     string text = Link.Str(msg, "text");
                     if (text != null && cfg.Clipboard) Post(delegate { SetClipboard(text); });
+                    break;
+                case "xstart":
+                case "xdata":
+                case "xend":
+                case "xcancel":
+                    OnXfer(Link.Str(msg, "t"), msg);
                     break;
             }
         }
@@ -1596,6 +1931,176 @@ namespace KMBridge
             UpdateStatus();
         }
 
+        // ── 剪貼簿的圖片和檔案：收（連線執行緒） ──
+        void OnXfer(string t, Dictionary<string, object> msg)
+        {
+            lock (xLock)
+            {
+                string id = Link.Str(msg, "id");
+                if (t == "xstart")
+                {
+                    if (xIn != null) { xIn.Abort(); xIn = null; }
+                    if (!cfg.Clipboard) return;
+                    try
+                    {
+                        xIn = new XferIn(msg);
+                        Log.Write("receiving " + xIn.Kind + " (" + xIn.Total + " bytes)");
+                    }
+                    catch (Exception e) { Log.Write("ignored incoming transfer: " + e.Message); }
+                    return;
+                }
+                if (xIn == null || xIn.Id != id) return;
+                var x = xIn;
+                try
+                {
+                    if (t == "xdata") { x.Write(Link.Str(msg, "d")); return; }
+                    xIn = null;
+                    if (t == "xcancel") { x.Abort(); return; }
+                    var tops = x.Finish();
+                    Xfer.CleanRecv(x.Id);
+                    Log.Write("received " + x.Kind + " (" + x.Total + " bytes)");
+                    Post(delegate { ApplyIncoming(x, tops); });
+                }
+                catch (Exception e)
+                {
+                    Log.Write("receive failed: " + e.Message);
+                    x.Abort();
+                    xIn = null;
+                }
+            }
+        }
+
+        void StopXfer()
+        {
+            lock (xLock)
+            {
+                if (xOut != null) { xOut.Cancel(); xOut = null; }
+                if (xIn != null) { xIn.Abort(); xIn = null; }
+            }
+        }
+
+        // 收完的放進剪貼簿（畫面執行緒）
+        void ApplyIncoming(XferIn x, List<string> tops)
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                try
+                {
+                    if (x.Kind == "image")
+                    {
+                        var png = File.ReadAllBytes(tops[0]);
+                        lastXSig = Xfer.ImageSig(png);
+                        var d = new DataObject();
+                        d.SetData("PNG", false, new MemoryStream(png));
+                        using (var ms = new MemoryStream(png))
+                        using (var img = Image.FromStream(ms))
+                            d.SetImage(new Bitmap(img));
+                        Clipboard.SetDataObject(d, true);
+                    }
+                    else
+                    {
+                        var sc = new StringCollection();
+                        sc.AddRange(tops.ToArray());
+                        lastXSig = "f:" + string.Join("\n", tops.ToArray());
+                        Clipboard.SetFileDropList(sc);
+                        if ((DateTime.UtcNow - x.Started).TotalSeconds > 1.5)
+                            tray.ShowBalloonTip(3000, Program.Title, "收到 " + x.Count + " 個檔案／資料夾，可以貼上了", ToolTipIcon.Info);
+                    }
+                    return;
+                }
+                catch (ExternalException) { Thread.Sleep(30); }
+                catch (Exception e) { Log.Write("clipboard set failed: " + e.Message); return; }
+            }
+        }
+
+        // ── 剪貼簿的圖片和檔案：送（畫面執行緒） ──
+        // 回傳 true：剪貼簿裡是檔案或圖片，已經處理了（不用再當文字送）
+        bool SendClipboardObjects(Link l)
+        {
+            StringCollection drop = null;
+            try { if (Clipboard.ContainsFileDropList()) drop = Clipboard.GetFileDropList(); }
+            catch (ExternalException) { }
+            if (drop != null && drop.Count > 0)
+            {
+                var paths = new List<string>();
+                foreach (string p in drop) paths.Add(p);
+                string sig = "f:" + string.Join("\n", paths.ToArray());
+                if (sig == lastXSig) return true;
+                lastXSig = sig;
+                // 資料夾可能很大，列檔案在背景做
+                new Thread(delegate()
+                {
+                    long total;
+                    string error;
+                    var list = Xfer.ListFiles(paths, out total, out error);
+                    if (list == null)
+                    {
+                        Log.Write("not sending files: " + error);
+                        if (error == "too-big" || error == "too-many")
+                            Post(delegate {
+                                tray.ShowBalloonTip(3000, Program.Title, error == "too-big"
+                                    ? "檔案太大（一次最多 " + Xfer.MaxFiles / 1024 / 1024 + " MB），沒有傳到另一台"
+                                    : "檔案太多（一次最多 " + Xfer.MaxEntries + " 個），沒有傳到另一台", ToolTipIcon.Warning);
+                            });
+                        return;
+                    }
+                    StartOut(l, "files", list, null, total);
+                }) { IsBackground = true, Name = "KMBridge list files" }.Start();
+                return true;
+            }
+            // 圖片：有文字的話當文字送（例如從 Office 複製的表格也會附一張圖）
+            bool hasText = false;
+            try { hasText = Clipboard.ContainsText(); } catch (ExternalException) { }
+            if (hasText) return false;
+            byte[] png = ReadClipboardPng();
+            if (png == null) return false;
+            string isig = Xfer.ImageSig(png);
+            if (isig == lastXSig) return true;
+            lastXSig = isig;
+            if (png.Length > Xfer.MaxImage) { Log.Write("not sending image: " + png.Length + " bytes"); return true; }
+            StartOut(l, "image", new List<Xfer.Entry> { new Xfer.Entry { P = "image.png", N = png.Length } }, png, png.Length);
+            return true;
+        }
+
+        void StartOut(Link l, string kind, List<Xfer.Entry> entries, byte[] data, long total)
+        {
+            lock (xLock)
+            {
+                if (l != link || !l.Ready) return;
+                if (xOut != null) xOut.Cancel();
+                Log.Write("sending " + kind + " (" + total + " bytes)");
+                xOut = new XferOut(l, kind, entries, data, total);
+            }
+        }
+
+        static byte[] ReadClipboardPng()
+        {
+            for (int i = 0; i < 5; i++)
+            {
+                try
+                {
+                    var d = Clipboard.GetDataObject();
+                    if (d == null) return null;
+                    if (d.GetDataPresent("PNG"))
+                    {
+                        var ms = d.GetData("PNG") as MemoryStream;
+                        if (ms != null) return ms.ToArray();
+                    }
+                    if (!Clipboard.ContainsImage()) return null;
+                    using (var img = Clipboard.GetImage())
+                    using (var ms = new MemoryStream())
+                    {
+                        if (img == null) return null;
+                        img.Save(ms, ImageFormat.Png);
+                        return ms.ToArray();
+                    }
+                }
+                catch (ExternalException) { Thread.Sleep(30); }
+                catch (Exception) { return null; }
+            }
+            return null;
+        }
+
         // ── 剪貼簿（畫面執行緒） ──
         static string ReadClipboard()
         {
@@ -1615,6 +2120,7 @@ namespace KMBridge
         {
             var l = link;
             if (l == null || !l.Ready || !cfg.Clipboard) return;
+            if (SendClipboardObjects(l)) return;
             string text = ReadClipboard();
             if (string.IsNullOrEmpty(text) || text == lastClip) return;
             lastClip = text;
@@ -1702,7 +2208,7 @@ namespace KMBridge
             side.Items.AddRange(Config.SideLabels);
             side.SelectedIndex = Math.Max(Array.IndexOf(Config.Sides, c.Side), 0);
             speed = new NumericUpDown { Minimum = 0.3m, Maximum = 4m, DecimalPlaces = 1, Increment = 0.1m, Value = (decimal)c.Speed, Width = 100 };
-            clipboard = new CheckBox { Text = "同步文字剪貼簿（一台複製，另一台貼上）", Checked = c.Clipboard, AutoSize = true };
+            clipboard = new CheckBox { Text = "同步剪貼簿：文字、圖片、檔案（一台複製，另一台貼上）", Checked = c.Clipboard, AutoSize = true };
             autostart = new CheckBox { Text = "開機自動啟動", Checked = Config.AutoStart, AutoSize = true };
 
             AddRow(t, null, enabled);

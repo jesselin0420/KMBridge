@@ -34,7 +34,7 @@ echo "2/3 檢查程式語法…"
 if command -v gjs >/dev/null; then
     tmp="$(mktemp -d)"
     trap 'rm -rf -- "${tmp:?}"' EXIT
-    for f in extension.js net.js prefs.js; do
+    for f in extension.js net.js xfer.js prefs.js; do
         # 拿掉 import/export 只檢查語法（GNOME 的模組在桌面外面載入不了）
         sed -E 's/^import .*$//; s/^export default //' "$SRC/$f" > "$tmp/$f.mjs"
         result="$(gjs -m "$tmp/$f.mjs" 2>&1 || true)"
@@ -51,7 +51,7 @@ fi
 
 echo "3/3 打包…"
 mkdir -p "$OUT"
-gnome-extensions pack "$SRC" --force --out-dir="$OUT" --schema="$SCHEMA" --extra-source=net.js
+gnome-extensions pack "$SRC" --force --out-dir="$OUT" --schema="$SCHEMA" --extra-source=net.js --extra-source=xfer.js
 
 echo
 echo "完成：$OUT/$UUID.shell-extension.zip"

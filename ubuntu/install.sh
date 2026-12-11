@@ -20,7 +20,7 @@ glib-compile-schemas --strict --dry-run "$SRC/schemas"
 
 echo "複製檔案到 $DEST"
 mkdir -p "$DEST/schemas"
-cp "$SRC/metadata.json" "$SRC/extension.js" "$SRC/net.js" "$SRC/prefs.js" "$DEST/"
+cp "$SRC/metadata.json" "$SRC/extension.js" "$SRC/net.js" "$SRC/xfer.js" "$SRC/prefs.js" "$DEST/"
 cp "$SRC/schemas/"*.gschema.xml "$DEST/schemas/"
 glib-compile-schemas "$DEST/schemas/"
 

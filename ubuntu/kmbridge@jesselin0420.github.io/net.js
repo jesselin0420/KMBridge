@@ -15,6 +15,13 @@
 //   wheel  {x,y}   120 為一格，y 正數＝往上，x 正數＝往右
 //   key    {c: Linux evdev 鍵碼, d:1/0}          clip   {text}   剪貼簿文字
 //   ping   {}
+//
+// 剪貼簿的圖片和檔案（複製的那一台送，另一台收完放進自己的剪貼簿）：
+//   xstart  {id, kind:'image'|'files', files:[{p:'資料夾/檔名', n:位元組數} 或 {p, dir:1}, ...]}
+//           p 用 '/' 分隔、相對路徑；沒有 '/' 的是最上層（貼上時的那幾個）；資料夾排在它的內容前面
+//           kind 是 image 時只有一個 {p:'image.png'}，內容是 PNG
+//   xdata   {id, d:base64}   依 files 的順序把每個檔案的內容接在一起，切成小塊送
+//   xend    {id}             全部送完        xcancel {id}   取消（剪貼簿又換了、讀檔失敗）
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -163,6 +170,7 @@ export class Link {
         this._lineLen = 0;
         this._queue = [];
         this._queued = 0;
+        this._inflight = 0;
         this._writing = false;
         this._lastRecv = GLib.get_monotonic_time();
         this._started = this._lastRecv;
@@ -186,6 +194,15 @@ export class Link {
             return GLib.SOURCE_CONTINUE;
         });
         this._read();
+    }
+
+    get closed() {
+        return this._closed;
+    }
+
+    // 還沒送出去的位元組（傳檔案時用來控制速度，免得塞住滑鼠鍵盤的訊息）
+    get pending() {
+        return this._queued + this._inflight;
     }
 
     send(msg) {
@@ -353,8 +370,10 @@ export class Link {
         this._queue = [];
         this._queued = 0;
         this._writing = true;
+        this._inflight = data.length;
         this._out.write_bytes_async(new GLib.Bytes(data), GLib.PRIORITY_DEFAULT, this._cancel, (stream, res) => {
             this._writing = false;
+            this._inflight = 0;
             let n;
             try {
                 n = stream.write_bytes_finish(res);

@@ -109,7 +109,7 @@ export default class KMBridgePrefs extends ExtensionPreferences {
         // ── 其他 ──
         const other = new Adw.PreferencesGroup({title: '其他'});
         page.add(other);
-        const clip = new Adw.SwitchRow({title: '同步文字剪貼簿', subtitle: '一台複製，另一台直接貼上'});
+        const clip = new Adw.SwitchRow({title: '同步剪貼簿', subtitle: '文字、圖片、檔案：一台複製，另一台直接貼上'});
         settings.bind('clipboard', clip, 'active', Gio.SettingsBindFlags.DEFAULT);
         other.add(clip);
         other.add(new Adw.ActionRow({

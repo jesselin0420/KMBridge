@@ -2,7 +2,7 @@
 //
 // 兩台電腦（這台 Ubuntu 和另一台 Windows 或 Linux）在同一個區網裡共用鍵盤滑鼠：
 //   - 哪一台的滑鼠移到「對方那一邊」的螢幕邊緣，就變成控制另一台；移回來就還回去
-//   - 文字剪貼簿自動同步
+//   - 剪貼簿自動同步：文字、圖片、檔案
 //   - Ctrl+Alt+Esc：控制對方時，緊急收回控制權
 //
 // 連線：一台「等對方連過來」（設定裡「另一台的 IP」空白），另一台填它的 IP 連過去；
@@ -25,12 +25,28 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {Link, isPrivateAddress, bbox, atEdge, entryPoint, step, exitPoint} from './net.js';
+import {Outgoing, Incoming, listFiles, cleanRecv, MAX_IMAGE, MAX_FILES} from './xfer.js';
 
 const EDGE_POLL_MS = 15;
 const COOLDOWN_US = 400 * 1000;
 const RETRY_SECONDS = 2;           // 主動連線失敗後幾秒再試
 const RETRY_BAD_PASSWORD = 10;
 const MAX_CLIP = 1024 * 1024;
+const CB = St.ClipboardType.CLIPBOARD;
+const FILES_MIME = 'x-special/gnome-copied-files';   // 檔案管理員複製檔案時用的格式
+const NOTIFY_AFTER_US = 1500 * 1000;                 // 傳超過這麼久才跳「收到檔案」通知
+
+const textDecoder = new TextDecoder('utf-8');
+const textEncoder = new TextEncoder();
+
+// 圖片的簡單指紋：自己放進剪貼簿的圖片，剪貼簿變了的通知回來時不要再送回去
+function imageSig(arr) {
+    let h = 2166136261;
+    const stepN = Math.max(1, Math.floor(arr.length / 4096));
+    for (let i = 0; i < arr.length; i += stepN)
+        h = Math.imul(h ^ arr[i], 16777619);
+    return `i:${arr.length}:${h >>> 0}`;
+}
 
 // 傳輸用的按鍵編號（1 左 2 右 3 中 4 上一頁 5 下一頁）↔ Clutter（1 左 2 中 3 右 8 上一頁 9 下一頁）
 // 虛擬裝置的 notify_button 也是用 Clutter 編號（實測：給 evdev 的 0x110 會被丟掉）
@@ -76,6 +92,9 @@ class Bridge {
         this._note = '';
         this._cooldownUntil = 0;
         this._lastClip = null;
+        this._lastXSig = null;         // 最後送出或收到的圖片／檔案（避免來回一直送）
+        this._xOut = null;             // 正在送的圖片／檔案
+        this._xIn = null;              // 正在收的圖片／檔案
         this._heldKeys = new Set();    // 被控制時，對方按著的鍵（放開時要補）
         this._heldButtons = new Set();
         this._wheelAcc = {x: 0, y: 0};
@@ -130,6 +149,7 @@ class Bridge {
         this._settings.disconnect(this._settingsId);
         Main.layoutManager.disconnect(this._monitorsId);
         this._selection.disconnect(this._selectionId);
+        this._stopXfer();
         this._stopNet();
         this._grabActor.destroy();
         this._grabActor = null;
@@ -371,6 +391,7 @@ class Bridge {
             return;
         }
         this._link = null;
+        this._stopXfer();
         this._leaveRemote(false, undefined, 'disconnected');
         this._endControlled();
         this._emitStatus();
@@ -409,6 +430,48 @@ class Bridge {
             if (typeof msg.text === 'string' && this._settings.get_boolean('clipboard')) {
                 this._lastClip = msg.text;
                 St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, msg.text);
+            }
+            break;
+        case 'xstart':
+            this._xIn?.abort();
+            this._xIn = null;
+            if (!this._settings.get_boolean('clipboard'))
+                break;
+            try {
+                this._xIn = new Incoming(msg);
+                log(`receiving ${this._xIn.kind} (${this._xIn.entries.length} entries, ${this._xIn.total} bytes)`);
+            } catch (e) {
+                log(`ignored incoming ${msg.kind}: ${e.message}`);
+            }
+            break;
+        case 'xdata':
+            if (this._xIn && this._xIn.id === msg.id) {
+                try {
+                    this._xIn.write(msg.d);
+                } catch (e) {
+                    log(`receive failed: ${e.message}`);
+                    this._xIn.abort();
+                    this._xIn = null;
+                }
+            }
+            break;
+        case 'xend':
+            if (this._xIn && this._xIn.id === msg.id) {
+                const x = this._xIn;
+                this._xIn = null;
+                try {
+                    this._applyIncoming(x, x.finish());
+                    cleanRecv(x.id);
+                } catch (e) {
+                    log(`receive failed: ${e.message}`);
+                    x.abort();
+                }
+            }
+            break;
+        case 'xcancel':
+            if (this._xIn && this._xIn.id === msg.id) {
+                this._xIn.abort();
+                this._xIn = null;
             }
             break;
         }
@@ -700,7 +763,110 @@ class Bridge {
     _readClipboard(send) {
         if (!this._link || !this._settings.get_boolean('clipboard'))
             return;
-        St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (clip, text) => {
+        const clip = St.Clipboard.get_default();
+        if (send) {
+            // 檔案優先（檔案管理員複製檔案時也會附上路徑文字），再來是圖片，最後才是文字
+            const types = clip.get_mimetypes(CB) ?? [];
+            const fileMime = types.includes(FILES_MIME) ? FILES_MIME : types.includes('text/uri-list') ? 'text/uri-list' : null;
+            if (fileMime) {
+                clip.get_content(CB, fileMime, (c, bytes) => {
+                    if (!this._sendFiles(bytes, fileMime))
+                        this._readText(true);
+                });
+                return;
+            }
+            // 圖片：有文字的話當文字送（例如從試算表複製的儲存格也會附一張圖）
+            const hasText = types.some(t => t.startsWith('text/plain') || ['UTF8_STRING', 'STRING', 'TEXT'].includes(t));
+            if (types.includes('image/png') && !hasText) {
+                clip.get_content(CB, 'image/png', (c, bytes) => this._sendImage(bytes));
+                return;
+            }
+        }
+        this._readText(send);
+    }
+
+    // 回傳 false：其實不是檔案（例如網址），當文字處理
+    _sendFiles(bytes, mime) {
+        const text = bytes ? textDecoder.decode(bytes.toArray()) : '';
+        let lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l);
+        if (mime === FILES_MIME)
+            lines = lines.slice(1);      // 第一行是 copy 或 cut
+        const uris = lines.filter(l => l.startsWith('file://'));
+        if (!uris.length)
+            return false;
+        const sig = `f:${uris.join('\n')}`;
+        if (sig === this._lastXSig || !this._link)
+            return true;
+        this._lastXSig = sig;
+        const list = listFiles(uris.map(u => Gio.File.new_for_uri(u)));
+        if (list.error) {
+            log(`not sending files: ${list.error}`);
+            if (list.error === 'too-big' || list.error === 'too-many') {
+                Main.notify('鍵鼠共用', list.error === 'too-big'
+                    ? `檔案太大（一次最多 ${MAX_FILES / 1024 / 1024} MB），沒有傳到另一台`
+                    : '檔案太多（一次最多 5000 個），沒有傳到另一台');
+            }
+            return true;
+        }
+        this._startOut('files', list);
+        return true;
+    }
+
+    _sendImage(bytes) {
+        if (!bytes || !this._link)
+            return;
+        const data = bytes.toArray();
+        if (!data.length)
+            return;
+        const sig = imageSig(data);
+        if (sig === this._lastXSig)
+            return;
+        this._lastXSig = sig;
+        if (data.length > MAX_IMAGE) {
+            log(`not sending image: ${data.length} bytes`);
+            return;
+        }
+        this._startOut('image', data);
+    }
+
+    _startOut(kind, payload) {
+        this._xOut?.cancel();
+        const x = new Outgoing(this._link, kind, payload, (done, ok) => {
+            if (this._xOut === done)
+                this._xOut = null;
+            log(`sent ${kind} ${ok ? 'ok' : 'cancelled'} (${done.total} bytes)`);
+        });
+        this._xOut = x;
+        log(`sending ${kind} (${x.total} bytes)`);
+    }
+
+    // 收完的圖片／檔案放進剪貼簿
+    _applyIncoming(x, tops) {
+        const clip = St.Clipboard.get_default();
+        if (x.kind === 'image') {
+            const [, data] = tops[0].load_contents(null);
+            this._lastXSig = imageSig(data);
+            clip.set_content(CB, 'image/png', new GLib.Bytes(data));
+            log(`received image (${data.length} bytes)`);
+            return;
+        }
+        const uris = tops.map(f => f.get_uri());
+        this._lastXSig = `f:${uris.join('\n')}`;
+        clip.set_content(CB, FILES_MIME, new GLib.Bytes(textEncoder.encode(`copy\n${uris.join('\n')}`)));
+        log(`received ${tops.length} files (${x.total} bytes)`);
+        if (GLib.get_monotonic_time() - x.started > NOTIFY_AFTER_US)
+            Main.notify('鍵鼠共用', `收到 ${tops.length} 個檔案／資料夾，可以貼上了`);
+    }
+
+    _stopXfer() {
+        this._xOut?.cancel();
+        this._xOut = null;
+        this._xIn?.abort();
+        this._xIn = null;
+    }
+
+    _readText(send) {
+        St.Clipboard.get_default().get_text(CB, (clip, text) => {
             if (typeof text !== 'string' || !text || text === this._lastClip)
                 return;
             this._lastClip = text;
